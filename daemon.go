@@ -29,12 +29,14 @@ type daemon struct {
 	titles *titleCache
 	bans   *banList
 
-	// Commands acquire lifeMu after mu. A continuation may take lifeMu,
-	// but must never acquire mu. Generation changes require both locks.
+	// Acquire lifeMu after mu when both are needed. Generation changes
+	// require both locks.
 	lifeMu  sync.Mutex
 	gen     uint64
 	ipcGen  uint64
 	instPid int
+
+	restoreSeq uint64 // guarded by mu and lifeMu on writes, either on reads
 
 	snapMu      sync.Mutex
 	snapFlight  bool
@@ -342,8 +344,7 @@ func (d *daemon) prepareAdd(query string) (string, error) {
 }
 
 func (d *daemon) handle(req ctlRequest) (ctlReply, func(ctlReply) ctlReply) {
-	// Run executes socket teardown and jump verification after releasing mu.
-	// Only teardown needs lifeMu, to serialize socket cleanup with start.
+	// Run executes continuations after releasing mu.
 	switch req.Cmd {
 	case "stop":
 		rep, after := d.stopBegin(req.ID)
@@ -354,6 +355,8 @@ func (d *daemon) handle(req ctlRequest) (ctlReply, func(ctlReply) ctlReply) {
 		}
 		rep, after := d.jumpBegin(req.ID, req.Args[0])
 		return rep, after
+	case "restore":
+		return d.restoreBegin(req.ID)
 	}
 	out, err := d.dispatch(req.Cmd, req.Args)
 	rep := ctlReply{ID: req.ID, Out: out}
@@ -413,8 +416,6 @@ func (d *daemon) dispatch(cmd string, args []string) (string, error) {
 		return d.start(pl)
 	case "stop":
 		return d.stop()
-	case "restore":
-		return d.restore()
 	case "ban":
 		if len(args) == 0 {
 			return "", errors.New("usage: dj ban <n|words>   (n = number from dj list)")
@@ -969,99 +970,302 @@ func (d *daemon) saveQuiet(path string) error {
 	return d.persistSnapshot(d.ipc, true, path)
 }
 
-func (d *daemon) restore() (string, error) {
+var (
+	errRestoreAllBanned  = errors.New("snapshot has no playable tracks (all banned); queue untouched")
+	errRestoreSuperseded = errors.New("restore superseded by a newer restore")
+	errRestoreRestarted  = errors.New("mpv restarted during restore")
+)
+
+type restorePlan struct {
+	gen, seq uint64
+	count    int
+	want     jumpTarget
+	timePos  float64
+	paused   bool
+	fallback string
+	warning  string
+}
+
+type restoreMPV interface {
+	mpvView
+	Call(context.Context, ...any) (json.RawMessage, string, error)
+}
+
+func (d *daemon) restoreBegin(id int) (ctlReply, func(ctlReply) ctlReply) {
+	fail := func(err error) (ctlReply, func(ctlReply) ctlReply) {
+		return ctlReply{ID: id, Err: err.Error()}, nil
+	}
 	snap, err := loadSnapshot(stateFile())
-	fallback := ""
+	plan := restorePlan{}
 	if err != nil || len(snap.Tracks) == 0 {
-		// stop() writes .autosave.m3u before quitting; when the json snapshot
-		// is gone or empty that file is still a usable queue.
+		// stop writes an M3U that can recover a missing or empty snapshot.
 		auto := filepath.Join(playlistDir(), ".autosave.m3u")
 		tracks, aerr := loadM3U(auto)
 		if aerr != nil || len(tracks) == 0 {
 			if err != nil {
-				return "", fmt.Errorf("no snapshot at %s", stateFile())
+				return fail(fmt.Errorf("no snapshot at %s", stateFile()))
 			}
-			return "", errors.New("snapshot is empty")
+			return fail(errors.New("snapshot is empty"))
 		}
 		snap = Snapshot{Tracks: tracks}
-		fallback = " (from .autosave.m3u)"
+		plan.fallback = " (from .autosave.m3u)"
 	}
-	tmp := filepath.Join(playlistDir(), ".restore.m3u")
-	if d.bans != nil {
-		// a restore must never resurrect a banned track
-		keep := make([]Track, 0, len(snap.Tracks))
-		for _, t := range snap.Tracks {
-			if d.bans.match(t.Title, t.URL) != nil {
-				continue
-			}
-			keep = append(keep, t)
-		}
-		if len(keep) != len(snap.Tracks) {
-			if snap.Pos >= len(keep) && len(keep) > 0 {
-				snap.Pos = len(keep) - 1
-			}
-			snap.Tracks = keep
-		}
+
+	banned := func(t Track) bool {
+		return d.bans != nil && d.bans.match(t.Title, t.URL) != nil
 	}
-	if err := writeM3U(tmp, snap.Tracks); err != nil {
-		return "", err
-	}
-	if !socketAlive(d.sock) {
-		if _, err := d.start(tmp); err != nil {
-			return "", err
-		}
-	} else {
-		c, err := d.client()
-		if err != nil {
-			return "", err
-		}
-		ctx, cancel := ctxTimeout(20 * time.Second)
-		defer cancel()
-		if _, errstr, err := c.Call(ctx, "loadlist", tmp, "replace"); err != nil {
-			return "", err
-		} else if errstr != "" && errstr != "success" {
-			return "", errors.New(errstr)
-		}
-	}
-	c, err := d.client()
-	if err != nil {
-		return "", err
-	}
-	// the snapshot can be stale (a rm that landed after the last save): clamp
-	// so mpv does not reject the position while the reply claims "#N".
 	pos := snap.Pos
-	if pos < 0 || pos >= len(snap.Tracks) {
+	validPos := pos >= 0 && pos < len(snap.Tracks)
+	if !validPos {
 		pos = 0
 	}
-	ctx, cancel := ctxTimeout(10 * time.Second)
-	_, _, _ = c.Call(ctx, "set_property", "playlist-pos", pos)
-	cancel()
+	currentBanned := validPos && banned(snap.Tracks[pos])
+	keep, newPos := filterBannedTracks(snap.Tracks, pos, banned)
+	if len(keep) == 0 {
+		return fail(errRestoreAllBanned)
+	}
+	if newPos < 0 {
+		newPos = 0
+		currentBanned = true
+	}
+	if currentBanned {
+		plan.warning = fmt.Sprintf("restore: current track was banned, starting at #%d", newPos+1)
+	} else if validPos {
+		plan.timePos = snap.TimePos
+	}
 
-	// resume mid-track: wait for the entry to demux, then seek to the saved offset
-	seeked := 0.0
-	if snap.TimePos > 2 {
-		if waitLoaded(c, 20*time.Second) {
-			sctx, scancel := ctxTimeout(5 * time.Second)
-			_, errstr, err := c.Call(sctx, "set_property", "time-pos", snap.TimePos)
-			scancel()
-			if err == nil && (errstr == "" || errstr == "success") {
-				seeked = snap.TimePos
-			}
+	path, err := filepath.Abs(filepath.Join(playlistDir(), ".restore.m3u"))
+	if err != nil {
+		return fail(err)
+	}
+	// mpv resolves relative M3U entries against the playlist directory.
+	// Write explicit paths so the target filename matches what mpv reports.
+	for i := range keep {
+		name := keep[i].URL
+		if name != "" && !filepath.IsAbs(name) && !strings.Contains(name, "://") {
+			keep[i].URL = filepath.Join(filepath.Dir(path), name)
 		}
 	}
-	if snap.Paused {
-		pctx, pcancel := ctxTimeout(5 * time.Second)
-		_, _, _ = c.Call(pctx, "set_property", "pause", true)
-		pcancel()
+	plan.count = len(keep)
+	plan.want = jumpTarget{Idx: newPos, File: keep[newPos].URL}
+	plan.paused = snap.Paused
+	var c *ipcClient
+	// A cold restore can be launching with just lifeMu held. Probe after it
+	// releases the lock so this restore can replace the queue it just loaded.
+	d.lifeMu.Lock()
+	running := socketAlive(d.sock)
+	d.lifeMu.Unlock()
+	if running {
+		c, err = d.client()
+		if err != nil {
+			return fail(err)
+		}
 	}
-	go d.prefetchTitles(c)
-	// persist immediately: the loadlist branch above changed mpv's queue, and
-	// a crash before the next 10s autosave tick would re-restore the old one.
-	go d.snapshotWith(c)
-	if seeked > 0 {
-		return fmt.Sprintf("restored %d tracks at #%d (%s in)%s", len(snap.Tracks), pos+1, mmss(seeked), fallback), nil
+	d.lifeMu.Lock()
+	defer d.lifeMu.Unlock()
+	if err := writeM3U(path, keep); err != nil {
+		return fail(err)
 	}
-	return fmt.Sprintf("restored %d tracks at #%d%s", len(snap.Tracks), pos+1, fallback), nil
+	d.restoreSeq++
+	plan.gen, plan.seq = d.gen, d.restoreSeq
+	if c != nil {
+		ctx, cancel := ctxTimeout(20 * time.Second)
+		err = restoreCall(ctx, c, "loadlist", path, "replace")
+		cancel()
+		if err != nil {
+			return fail(fmt.Errorf("load restore playlist: %w", err))
+		}
+	}
+	return ctlReply{ID: id}, func(rep ctlReply) ctlReply {
+		client := c
+		if client == nil {
+			var err error
+			client, err = d.startRestore(&plan, path)
+			if err != nil {
+				rep.Err = err.Error()
+				return rep
+			}
+		}
+		rep = d.finishRestore(rep, client, plan)
+		if rep.Err == "" {
+			err := d.restoreAction(plan, func() error {
+				go d.prefetchTitles(client)
+				go d.snapshotWith(client)
+				return nil
+			})
+			if err != nil {
+				rep.Out, rep.Err = "", err.Error()
+			}
+		}
+		return rep
+	}
+}
+
+// startRestore waits for the launched player without holding mu. It publishes
+// the connection under both locks once the socket is ready.
+func (d *daemon) startRestore(plan *restorePlan, path string) (*ipcClient, error) {
+	d.lifeMu.Lock()
+	if err := d.checkRestore(*plan); err != nil {
+		d.lifeMu.Unlock()
+		return nil, err
+	}
+	pid, startErr := startMPV(d.sock, path)
+	d.lifeMu.Unlock()
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.lifeMu.Lock()
+	defer d.lifeMu.Unlock()
+	if err := d.checkRestore(*plan); err != nil {
+		return nil, err
+	}
+	if pid != 0 {
+		d.bumpGen(pid)
+		d.disconnectMPV()
+		plan.gen = d.gen
+	}
+	if startErr != nil {
+		return nil, fmt.Errorf("mpv failed to start: %v (see %s)", startErr, mpvLogPath())
+	}
+	if err := d.connectMPV(); err != nil {
+		return nil, err
+	}
+	return d.ipc, nil
+}
+
+// checkRestore runs with mu or lifeMu held.
+func (d *daemon) checkRestore(plan restorePlan) error {
+	if d.gen != plan.gen {
+		return errRestoreRestarted
+	}
+	if d.restoreSeq != plan.seq {
+		return errRestoreSuperseded
+	}
+	return nil
+}
+
+// Restore polls outside the locks. Serialize a check and the subsequent write
+// with daemon commands so a confirmed target cannot be moved by another verb
+// between the final check and the seek.
+func (d *daemon) restoreAction(plan restorePlan, action func() error) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.checkRestore(plan); err != nil {
+		return err
+	}
+	if action == nil {
+		return nil
+	}
+	return action()
+}
+
+func isRestoreInterrupted(err error) bool {
+	return errors.Is(err, errRestoreRestarted) || errors.Is(err, errRestoreSuperseded)
+}
+
+func (d *daemon) finishRestore(rep ctlReply, c restoreMPV, plan restorePlan) ctlReply {
+	fail := func(err error) ctlReply {
+		rep.Err = err.Error()
+		return rep
+	}
+	_, err := pollRestore(20*time.Second, func(ctx context.Context) (bool, error) {
+		if err := d.restoreAction(plan, nil); err != nil {
+			return false, err
+		}
+		count, err := c.PropInt(ctx, "playlist-count")
+		return count == plan.count, err
+	})
+	if err != nil {
+		if isRestoreInterrupted(err) {
+			return fail(err)
+		}
+		return fail(fmt.Errorf("wait for restore playlist: %w", err))
+	}
+	if err := d.restoreAction(plan, func() error {
+		ctx, cancel := ctxTimeout(5 * time.Second)
+		defer cancel()
+		return restoreCall(ctx, c, "set_property", "playlist-pos", plan.want.Idx)
+	}); err != nil {
+		if isRestoreInterrupted(err) {
+			return fail(err)
+		}
+		return fail(fmt.Errorf("set playlist-pos to #%d: %w", plan.want.Idx+1, err))
+	}
+	_, jumpErr := verifyJump(c, plan.want, 600*time.Millisecond)
+	if err := d.restoreAction(plan, nil); err != nil {
+		return fail(err)
+	}
+	if jumpErr != nil {
+		return fail(fmt.Errorf("verify restore position #%d: %w", plan.want.Idx+1, jumpErr))
+	}
+
+	var warnings []string
+	if plan.warning != "" {
+		warnings = append(warnings, plan.warning)
+	}
+	offset := ""
+	if plan.timePos > 2 {
+		seekErr := d.seekRestore(c, plan)
+		if isRestoreInterrupted(seekErr) {
+			return fail(seekErr)
+		}
+		if seekErr != nil {
+			warnings = append(warnings, fmt.Sprintf("seek to %s failed: %v", mmss(plan.timePos), seekErr))
+		} else {
+			offset = fmt.Sprintf(" (%s in)", mmss(plan.timePos))
+		}
+	}
+	if err := d.restoreAction(plan, func() error {
+		ctx, cancel := ctxTimeout(5 * time.Second)
+		defer cancel()
+		return restoreCall(ctx, c, "set_property", "pause", plan.paused)
+	}); err != nil {
+		if isRestoreInterrupted(err) {
+			return fail(err)
+		}
+		warnings = append(warnings, fmt.Sprintf("set pause to %t failed: %v", plan.paused, err))
+	}
+	rep.Out = fmt.Sprintf("restored %d tracks at #%d%s%s", plan.count, plan.want.Idx+1, offset, plan.fallback)
+	if len(warnings) > 0 {
+		rep.Out += "\n" + strings.Join(warnings, "\n")
+	}
+	return rep
+}
+
+func (d *daemon) seekRestore(c restoreMPV, plan restorePlan) error {
+	if _, err := waitEntryLoaded(c, plan.want, 20*time.Second); err != nil {
+		if guardErr := d.restoreAction(plan, nil); guardErr != nil {
+			return guardErr
+		}
+		return err
+	}
+	return d.restoreAction(plan, func() error {
+		ctx, cancel := ctxTimeout(5 * time.Second)
+		defer cancel()
+		loaded, err := restoreEntryLoaded(ctx, c, plan.want)
+		if err != nil {
+			return err
+		}
+		if !loaded {
+			return errJumpTargetMoved
+		}
+		return restoreCall(ctx, c, "set_property", "time-pos", plan.timePos)
+	})
+}
+
+func restoreCall(ctx context.Context, c restoreMPV, args ...any) error {
+	_, status, err := c.Call(ctx, args...)
+	if err != nil {
+		return err
+	}
+	switch status {
+	case "success":
+		return nil
+	case "":
+		return errors.New("mpv returned no command status")
+	default:
+		return errors.New(status)
+	}
 }
 
 // snapshot persists the live mpv queue + position so a kill never loses it.
@@ -1212,20 +1416,62 @@ func (d *daemon) snapshotStatus() string {
 	return fmt.Sprintf("last snapshot: %s ago (ok)", age)
 }
 
-// waitLoaded blocks until mpv has a duration for the current entry, i.e. the
-// file is demuxed far enough that seeking is meaningful.
-func waitLoaded(c *ipcClient, timeout time.Duration) bool {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		ctx, cancel := ctxTimeout(1500 * time.Millisecond)
-		dur, err := c.PropFloat(ctx, "duration")
-		cancel()
-		if err == nil && dur > 0 {
-			return true
-		}
-		time.Sleep(120 * time.Millisecond)
+// playlist-pos can change before playback switches. Check the playing index
+// and its filename before relying on duration from the demuxer.
+func restoreEntryLoaded(ctx context.Context, c mpvView, want jumpTarget) (bool, error) {
+	pl, err := readPlaylist(ctx, c)
+	if err != nil {
+		return false, fmt.Errorf("read playlist: %w", err)
 	}
-	return false
+	if want.Idx < 0 || want.Idx >= len(pl) || pl[want.Idx].Filename != want.File {
+		return false, nil
+	}
+	pos, err := jumpPosition(ctx, c)
+	if err != nil {
+		return false, fmt.Errorf("read playlist-pos: %w", err)
+	}
+	if pos != want.Idx {
+		return false, nil
+	}
+	playing, err := c.PropInt(ctx, "playlist-playing-pos")
+	if err != nil {
+		return false, fmt.Errorf("read playlist-playing-pos: %w", err)
+	}
+	if playing != want.Idx {
+		return false, nil
+	}
+	dur, err := c.PropFloat(ctx, "duration")
+	if err != nil {
+		// mpv reports this while the current entry's demuxer is opening.
+		if err.Error() == "property unavailable" {
+			return false, nil
+		}
+		return false, fmt.Errorf("read duration: %w", err)
+	}
+	return dur > 0, nil
+}
+
+func waitEntryLoaded(c mpvView, want jumpTarget, budget time.Duration) (bool, error) {
+	return pollRestore(budget, func(ctx context.Context) (bool, error) {
+		return restoreEntryLoaded(ctx, c, want)
+	})
+}
+
+func pollRestore(budget time.Duration, ready func(context.Context) (bool, error)) (bool, error) {
+	ctx, cancel := ctxTimeout(budget)
+	defer cancel()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if ok, err := ready(ctx); err != nil || ok {
+			return ok, err
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	return false, ctx.Err()
 }
 
 // ---------- server ----------
@@ -1272,9 +1518,8 @@ func (d *daemon) Run() error {
 					d.mu.Lock()
 					rep, after = d.handle(req)
 					d.mu.Unlock()
-					// verbs whose tail is a bounded wait (stop's socket
-					// teardown, pos letting mpv move) finish it here so the
-					// daemon lock is free while they sleep
+					// Teardown, position verification, and restore waits
+					// finish here so the daemon lock is free while they sleep.
 					if after != nil {
 						rep = after(rep)
 					}
