@@ -10,8 +10,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -20,6 +22,11 @@ type tgClient struct {
 	token string
 	base  string
 	http  *http.Client
+
+	callbackMu      sync.Mutex
+	seenCallbacks   map[string]time.Time
+	lastSeenSweep   time.Time
+	pendingConfirms map[confirmMessage]pendingConfirm
 }
 
 type tgUpdate struct {
@@ -149,8 +156,8 @@ func kbMenu() map[string]any {
 	return map[string]any{"inline_keyboard": [][]map[string]any{
 		{btn("🔄 Now", "now"), btn("📜 Queue", "list")},
 		{btn("⏭ Skip", "skip"), btn("⏸ Pause", "pause"), btn("▶️ Play", "play")},
-		{btn("💾 Save", "save"), btn("🛑 Stop mpv", "stop")},
-		{btn("↩️ Restore", "restore")},
+		{btn("💾 Save", "save"), btn("🛑 Stop mpv…", "stop")},
+		{btn("↩️ Restore…", "restore")},
 		{btn("🔉 Vol -10", "vol:-10"), btn("🔊 Vol +10", "vol:+10")},
 	}}
 }
@@ -423,21 +430,48 @@ func (t *tgClient) sendLong(chatID int64, text string, markup any) {
 
 // ---- polling ----
 
-func offsetPath() string { return filepath.Join(homeDir(), ".dj", "bot.offset") }
+var botOffsetPath = filepath.Join(homeDir(), ".dj", "bot.offset")
 
-func readOffset() int {
+func offsetPath() string { return botOffsetPath }
+
+func readOffsetOrFail() (int, error) {
 	buf, err := os.ReadFile(offsetPath())
-	if err != nil {
-		return 0
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
 	}
-	var n int
-	fmt.Sscanf(strings.TrimSpace(string(buf)), "%d", &n)
-	return n
+	if err != nil {
+		return 0, fmt.Errorf("read bot.offset: %w", err)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(buf)))
+	if err != nil || n < 0 {
+		return 0, errors.New("bot.offset is corrupt — delete it or fix it before starting (refusing to replay 24h of commands)")
+	}
+	return n, nil
 }
 
-func writeOffset(n int) {
-	_ = os.MkdirAll(filepath.Dir(offsetPath()), 0o755)
-	_ = os.WriteFile(offsetPath(), []byte(fmt.Sprintf("%d", n)), 0o644)
+func writeOffset(n int) error {
+	path := offsetPath()
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".offset-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.WriteString(strconv.Itoa(n))
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func botStartedPath() string { return filepath.Join(homeDir(), ".dj", "bot.started") }
@@ -460,6 +494,10 @@ func writeStarted(at time.Time) {
 }
 
 func runBot() error {
+	off, err := readOffsetOrFail()
+	if err != nil {
+		return err
+	}
 	env := readEnvFile(filepath.Join(homeDir(), ".hermes", ".env"))
 	token := os.Getenv("TELEGRAM_BOT_TOKEN")
 	if token == "" {
@@ -506,41 +544,162 @@ func runBot() error {
 		}
 	}
 	writeStarted(now)
+	return t.pollUpdates(allow, off)
+}
 
-	// one update at a time froze every later tap behind a long /add, so each
-	// update runs in its own goroutine, bounded to keep the box sane
-	sem := make(chan struct{}, 4)
-	dispatch := func(u tgUpdate) {
-		if u.CallbackQuery != nil {
-			t.handleCallback(u.CallbackQuery, allow)
-			return
-		}
-		m := u.Message
-		if m == nil {
-			return
-		}
-		if !allow[fmt.Sprintf("%d", m.Chat.ID)] {
-			// stay silent: replying to strangers turns the bot into a spam
-			// oracle and burns Telegram flood budget
-			fmt.Fprintf(os.Stderr, "djbot: ignored message from unlisted chat %d\n", m.Chat.ID)
-			return
-		}
-		if strings.TrimSpace(m.Text) == "" {
-			return
-		}
-		msg, markup := handleBotCommand(m.Text)
-		if markup == nil {
-			markup = kbMenu()
-		}
-		t.sendLong(m.Chat.ID, msg, markup)
+type chatLane struct {
+	mu   sync.Mutex
+	tail chan struct{}
+}
+
+type dispatchedUpdate struct {
+	offset   int
+	finished bool
+}
+
+type botDispatcher struct {
+	client *tgClient
+	allow  map[string]bool
+	sem    chan struct{}
+
+	mu      sync.Mutex
+	lanes   map[int64]*chatLane
+	pending []*dispatchedUpdate
+	offset  int
+	err     error
+}
+
+func newBotDispatcher(client *tgClient, allow map[string]bool, offset int) *botDispatcher {
+	return &botDispatcher{
+		client: client, allow: allow, sem: make(chan struct{}, 4),
+		lanes: make(map[int64]*chatLane), offset: offset,
 	}
+}
 
+// laneFor is called while holding d.mu.
+func (d *botDispatcher) laneFor(id int64) *chatLane {
+	lane := d.lanes[id]
+	if lane == nil {
+		lane = &chatLane{}
+		d.lanes[id] = lane
+	}
+	return lane
+}
+
+// dispatch registers updates in delivery order before starting any goroutine.
+func (d *botDispatcher) dispatch(u tgUpdate) <-chan struct{} {
+	m := u.Message
+	if u.CallbackQuery != nil {
+		m = u.CallbackQuery.Message
+	}
+	var chatID int64
+	if m != nil {
+		chatID = m.Chat.ID
+	}
+	update := &dispatchedUpdate{offset: u.UpdateID + 1}
+	done := make(chan struct{})
+	d.mu.Lock()
+	lane := d.laneFor(chatID)
+	previous := lane.tail
+	lane.tail = done
+	d.pending = append(d.pending, update)
+	d.mu.Unlock()
+
+	go func() {
+		defer func() {
+			d.mu.Lock()
+			if r := recover(); r != nil && d.err == nil {
+				d.err = fmt.Errorf("bot handler panicked on update %d: %v", u.UpdateID, r)
+			}
+			if lane.tail == done {
+				delete(d.lanes, chatID)
+			}
+			d.mu.Unlock()
+			close(done)
+		}()
+		// A mutex alone would let goroutine scheduling choose the order. Wait
+		// for our predecessor before taking one of the cross-chat slots.
+		if previous != nil {
+			<-previous
+		}
+		d.sem <- struct{}{}
+		defer func() { <-d.sem }()
+		if _, err := d.checkpoint(); err != nil {
+			return
+		}
+		lane.mu.Lock()
+		defer lane.mu.Unlock()
+		d.client.handleUpdate(u, d.allow)
+		d.persistOffset(update)
+	}()
+	return done
+}
+
+func (d *botDispatcher) checkpoint() (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.offset, d.err
+}
+
+func (d *botDispatcher) persistOffset(update *dispatchedUpdate) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	update.finished = true
+	ready := 0
+	for ready < len(d.pending) && d.pending[ready].finished {
+		ready++
+	}
+	if ready == 0 || d.err != nil {
+		return
+	}
+	// Telegram treats an offset as cumulative, so a later completion cannot
+	// skip an earlier unfinished update. A crash can replay a handler that
+	// already ran, giving reads and explicit commands at-least-once delivery.
+	offset := d.pending[ready-1].offset
+	if err := writeOffset(offset); err != nil {
+		d.err = fmt.Errorf("persist bot.offset: %w", err)
+		return
+	}
+	d.offset = offset
+	clear(d.pending[:ready])
+	d.pending = d.pending[ready:]
+}
+
+func (t *tgClient) handleUpdate(u tgUpdate, allow map[string]bool) {
+	if u.CallbackQuery != nil {
+		t.handleCallback(u.CallbackQuery, allow)
+		return
+	}
+	m := u.Message
+	if m == nil {
+		return
+	}
+	if !allow[strconv.FormatInt(m.Chat.ID, 10)] {
+		fmt.Fprintf(os.Stderr, "djbot: ignored message from unlisted chat %d\n", m.Chat.ID)
+		return
+	}
+	if strings.TrimSpace(m.Text) == "" {
+		return
+	}
+	msg, markup := handleBotCommand(m.Text)
+	if markup == nil {
+		markup = kbMenu()
+	}
+	t.sendLong(m.Chat.ID, msg, markup)
+}
+
+func (t *tgClient) pollUpdates(allow map[string]bool, off int) error {
+	d := newBotDispatcher(t, allow, off)
 	const baseBackoff = 2 * time.Second
 	const maxBackoff = 30 * time.Second
 	backoff := baseBackoff
-	off := readOffset()
 	for {
-		params := map[string]any{"offset": off, "timeout": 30}
+		ack, err := d.checkpoint()
+		if err != nil {
+			return err
+		}
+		// Polling past an update acknowledges it on Telegram's side too.
+		params := map[string]any{"offset": ack, "timeout": 30}
 		res, err := t.call("getUpdates", params)
 		if err != nil {
 			msg := err.Error()
@@ -565,100 +724,207 @@ func runBot() error {
 		if err := json.Unmarshal(res, &ups); err != nil {
 			continue
 		}
+		sort.Slice(ups, func(i, j int) bool { return ups[i].UpdateID < ups[j].UpdateID })
+		before := off
 		for _, u := range ups {
-			// the offset is advanced here, in the loop, before dispatch: it must
-			// never depend on how long a handler takes
+			if u.UpdateID < off {
+				continue
+			}
 			off = u.UpdateID + 1
-			writeOffset(off)
-			// take the slot HERE, not inside the goroutine: a burst of updates
-			// behind a slow /add would otherwise park an unbounded number of
-			// goroutines. Pausing the poll loop is safe — the offset is already
-			// persisted, so nothing is lost, just fetched later.
-			sem <- struct{}{}
-			go func(u tgUpdate) {
-				defer func() { <-sem }()
-				defer func() {
-					// a handler panic must not take the whole bot down
-					if r := recover(); r != nil {
-						fmt.Fprintf(os.Stderr, "djbot: handler panic: %v\n", r)
-					}
-				}()
-				dispatch(u)
-			}(u)
+			d.dispatch(u)
+		}
+		if len(ups) > 0 && off == before {
+			// Telegram immediately returns outstanding updates, up to 100.
+			// Give their handlers time to finish before requesting them again.
+			time.Sleep(250 * time.Millisecond)
 		}
 	}
 }
 
+const callbackTTL = 60 * time.Second
+
+type confirmMessage struct {
+	chatID    int64
+	messageID int
+}
+
+type pendingConfirm struct {
+	verb   string
+	opened time.Time
+}
+
+func (c pendingConfirm) data() string {
+	return fmt.Sprintf("cfm:%s:%d", c.verb, c.opened.Unix())
+}
+
+var confirmPrompts = map[string]string{
+	"stop":    "Stop mpv?",
+	"restore": "Replace the current queue with the saved queue?",
+}
+
+func cfmMarkup(c pendingConfirm) map[string]any {
+	return map[string]any{"inline_keyboard": [][]map[string]any{{
+		{"text": "Confirm", "callback_data": c.data()},
+		{"text": "Cancel", "callback_data": "cfm:no"},
+	}}}
+}
+
+func (t *tgClient) rememberCallback(id string, now time.Time) bool {
+	t.callbackMu.Lock()
+	defer t.callbackMu.Unlock()
+	if now.Sub(t.lastSeenSweep) >= callbackTTL {
+		for id, seen := range t.seenCallbacks {
+			if now.Sub(seen) > callbackTTL {
+				delete(t.seenCallbacks, id)
+			}
+		}
+		for key, pending := range t.pendingConfirms {
+			if now.Sub(pending.opened) > callbackTTL {
+				delete(t.pendingConfirms, key)
+			}
+		}
+		t.lastSeenSweep = now
+	}
+	if seen, ok := t.seenCallbacks[id]; ok && now.Sub(seen) <= callbackTTL {
+		return false
+	}
+	if t.seenCallbacks == nil {
+		t.seenCallbacks = make(map[string]time.Time)
+	}
+	t.seenCallbacks[id] = now
+	return true
+}
+
+func (t *tgClient) answerCallback(id, text string) {
+	_, _ = t.call("answerCallbackQuery", map[string]any{"callback_query_id": id, "text": text})
+}
+
+func (t *tgClient) requestConfirmation(cq *tgCallbackQuery, key confirmMessage, prompt string) {
+	t.answerCallback(cq.ID, "Confirm to continue")
+	t.callbackMu.Lock()
+	if t.pendingConfirms == nil {
+		t.pendingConfirms = make(map[confirmMessage]pendingConfirm)
+	}
+	confirmation, ok := t.pendingConfirms[key]
+	now := time.Now()
+	if !ok || confirmation.verb != cq.Data || now.Sub(confirmation.opened) > callbackTTL {
+		confirmation = pendingConfirm{verb: cq.Data, opened: now}
+		t.pendingConfirms[key] = confirmation
+	}
+	t.callbackMu.Unlock()
+	if err := t.editText(key.chatID, key.messageID, prompt, cfmMarkup(confirmation)); err != nil {
+		fmt.Fprintf(os.Stderr, "djbot: edit confirmation: %v\n", err)
+	}
+}
+
+func (t *tgClient) confirmCallback(cq *tgCallbackQuery, key confirmMessage) string {
+	cancel := cq.Data == "cfm:no"
+	t.callbackMu.Lock()
+	confirmation, ok := t.pendingConfirms[key]
+	matches := ok && (cancel || cq.Data == confirmation.data())
+	if matches {
+		delete(t.pendingConfirms, key)
+	}
+	t.callbackMu.Unlock()
+
+	if matches && time.Since(confirmation.opened) <= callbackTTL {
+		if !cancel {
+			return confirmation.verb
+		}
+		t.answerCallback(cq.ID, "Cancelled")
+		t.callbackReply(key, botHelp)
+		return ""
+	}
+	t.answerCallback(cq.ID, "expired, tap again")
+	// A sweep or restart can remove the pending state while the old buttons
+	// remain visible. Restore the menu on that message so the user can retry.
+	if matches || !ok && (cq.Message.Text == confirmPrompts["stop"] || cq.Message.Text == confirmPrompts["restore"]) {
+		t.callbackReply(key, botHelp)
+	}
+	return ""
+}
+
 func (t *tgClient) handleCallback(cq *tgCallbackQuery, allow map[string]bool) {
+	if !t.rememberCallback(cq.ID, time.Now()) {
+		return
+	}
 	if cq.Message == nil {
 		// answer anyway: an untouched callback query leaves the tap spinner up
-		_, _ = t.call("answerCallbackQuery", map[string]any{"callback_query_id": cq.ID, "text": "expired"})
+		t.answerCallback(cq.ID, "expired")
 		return
 	}
 	chatID := cq.Message.Chat.ID
-	if !allow[fmt.Sprintf("%d", chatID)] {
-		_, _ = t.call("answerCallbackQuery", map[string]any{"callback_query_id": cq.ID, "text": "not allowed"})
+	if !allow[strconv.FormatInt(chatID, 10)] {
+		t.answerCallback(cq.ID, "not allowed")
 		return
 	}
+	key := confirmMessage{chatID: chatID, messageID: cq.Message.MessageID}
 
 	// a /find hit: q:<11-char video id>
 	if id, ok := strings.CutPrefix(cq.Data, "q:"); ok {
 		if !botVideoID(id) {
-			_, _ = t.call("answerCallbackQuery", map[string]any{"callback_query_id": cq.ID, "text": "unknown"})
+			t.answerCallback(cq.ID, "unknown")
 			return
 		}
-		_, _ = t.call("answerCallbackQuery", map[string]any{"callback_query_id": cq.ID, "text": "queueing…"})
-		out := callCtl("add", []string{"https://www.youtube.com/watch?v=" + id}, 180*time.Second)
-		if err := t.editText(chatID, cq.Message.MessageID, out); err != nil {
-			t.sendLong(chatID, out, kbMenu())
-		}
+		t.answerCallback(cq.ID, "queueing…")
+		out := botCtl("add", []string{"https://www.youtube.com/watch?v=" + id}, 180*time.Second)
+		t.callbackReply(key, out)
 		return
 	}
 
 	// a volume button: vol:-10 / vol:+10
 	if arg, ok := strings.CutPrefix(cq.Data, "vol:"); ok {
-		_, _ = t.call("answerCallbackQuery", map[string]any{"callback_query_id": cq.ID, "text": "volume"})
+		t.answerCallback(cq.ID, "volume")
 		var vargs []string
 		if arg != "" {
 			vargs = []string{arg}
 		}
-		out := callCtl("vol", vargs, 10*time.Second)
-		if err := t.editText(chatID, cq.Message.MessageID, out); err != nil {
-			t.sendLong(chatID, out, kbMenu())
-		}
+		t.callbackReply(key, botCtl("vol", vargs, 10*time.Second))
 		return
 	}
 
-	verb, ok := map[string]string{
-		"now": "now", "list": "list", "skip": "skip", "pause": "pause",
-		"play": "play", "save": "save", "stop": "stop", "restore": "restore",
-	}[cq.Data]
-	if !ok {
-		_, _ = t.call("answerCallbackQuery", map[string]any{"callback_query_id": cq.ID, "text": "unknown"})
+	if prompt, ok := confirmPrompts[cq.Data]; ok {
+		t.requestConfirmation(cq, key, prompt)
 		return
 	}
-	// ack the tap first: the toast lands instantly while the work runs
-	toast := map[string]string{"skip": "skipping", "pause": "pausing", "play": "playing",
+	verb := cq.Data
+	if strings.HasPrefix(verb, "cfm:") {
+		verb = t.confirmCallback(cq, key)
+		if verb == "" {
+			return
+		}
+	}
+	toast, ok := map[string]string{"skip": "skipping", "pause": "pausing", "play": "playing",
 		"save": "saving", "stop": "stopping mpv", "list": "loading queue…", "now": "…",
-		"restore": "restoring…"}[cq.Data]
-	_, _ = t.call("answerCallbackQuery", map[string]any{"callback_query_id": cq.ID, "text": toast})
+		"restore": "restoring…"}[verb]
+	if !ok {
+		t.answerCallback(cq.ID, "unknown")
+		return
+	}
+
+	// ack the tap first: the toast lands instantly while the work runs
+	t.answerCallback(cq.ID, toast)
 
 	timeout := 30 * time.Second
 	if verb == "restore" {
 		timeout = 90 * time.Second
 	}
-	out := callCtl(verb, nil, timeout)
-	if err := t.editText(chatID, cq.Message.MessageID, out); err != nil {
-		t.sendLong(chatID, out, kbMenu())
+	t.callbackReply(key, botCtl(verb, nil, timeout))
+}
+
+func (t *tgClient) callbackReply(key confirmMessage, text string) {
+	markup := kbMenu()
+	if err := t.editText(key.chatID, key.messageID, text, markup); err != nil {
+		t.sendLong(key.chatID, text, markup)
 	}
 }
 
-func (t *tgClient) editText(chatID int64, msgID int, text string) error {
+func (t *tgClient) editText(chatID int64, msgID int, text string, markup any) error {
 	if len(text) > 3900 {
 		return errors.New("too long to edit")
 	}
 	_, err := t.call("editMessageText", map[string]any{
-		"chat_id": chatID, "message_id": msgID, "text": text, "reply_markup": kbMenu(),
+		"chat_id": chatID, "message_id": msgID, "text": text, "reply_markup": markup,
 	})
 	if err != nil && strings.Contains(err.Error(), "not modified") {
 		return nil // Telegram 400s when the text is identical; harmless

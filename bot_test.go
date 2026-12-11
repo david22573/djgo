@@ -249,6 +249,12 @@ func TestHandleCallbackRoutes(t *testing.T) {
 					ChatID     int64  `json:"chat_id"`
 					MessageID  int    `json:"message_id"`
 					Text       string `json:"text"`
+					Markup     struct {
+						Buttons [][]struct {
+							Text string `json:"text"`
+							Data string `json:"callback_data"`
+						} `json:"inline_keyboard"`
+					} `json:"reply_markup"`
 				}
 			}
 			requests := make(chan request, 2)
@@ -271,22 +277,51 @@ func TestHandleCallbackRoutes(t *testing.T) {
 			client := &tgClient{base: server.URL + "/", http: server.Client()}
 			msg := &tgMessage{MessageID: 7}
 			msg.Chat.ID = 42
-			client.handleCallback(&tgCallbackQuery{ID: "tap", Data: tc.data, Message: msg}, map[string]bool{"42": true})
+			allow := map[string]bool{"42": true}
+			callback := &tgCallbackQuery{ID: "tap", Data: tc.data, Message: msg}
 
-			rec.wantCalls(t, tc.calls...)
-			if got, want := len(requests), 1+len(tc.calls); got != want {
-				t.Fatalf("Telegram requests = %d, want %d", got, want)
-			}
-			ack := <-requests
-			if ack.path != "/answerCallbackQuery" || ack.body.CallbackID != "tap" || ack.body.Text != tc.toast {
-				t.Errorf("unexpected callback answer: %+v", ack)
-			}
-			if len(tc.calls) != 0 {
+			checkReplies := func(toast, editText string) request {
+				t.Helper()
+				want := 1
+				if editText != "" {
+					want++
+				}
+				if got := len(requests); got != want {
+					t.Fatalf("callback %q sent %d Telegram requests, want %d", callback.ID, got, want)
+				}
+				ack := <-requests
+				if ack.path != "/answerCallbackQuery" || ack.body.CallbackID != callback.ID || ack.body.Text != toast {
+					t.Errorf("unexpected callback answer: %+v", ack)
+				}
+				if editText == "" {
+					return request{}
+				}
 				edit := <-requests
-				if edit.path != "/editMessageText" || edit.body.ChatID != 42 || edit.body.MessageID != 7 || edit.body.Text != "ok" {
+				if edit.path != "/editMessageText" || edit.body.ChatID != 42 || edit.body.MessageID != 7 || edit.body.Text != editText {
 					t.Errorf("unexpected message edit: %+v", edit)
 				}
+				return edit
 			}
+
+			if tc.data == "restore" {
+				client.handleCallback(callback, allow)
+				rec.wantCalls(t)
+				prompt := checkReplies("Confirm to continue", "Replace the current queue with the saved queue?")
+				buttons := prompt.body.Markup.Buttons
+				if len(buttons) != 1 || len(buttons[0]) != 2 || buttons[0][0].Text != "Confirm" {
+					t.Fatalf("unexpected confirmation keyboard: %+v", buttons)
+				}
+				msg.Text = prompt.body.Text
+				callback = &tgCallbackQuery{ID: "confirm", Data: buttons[0][0].Data, Message: msg}
+			}
+
+			client.handleCallback(callback, allow)
+			rec.wantCalls(t, tc.calls...)
+			var editText string
+			if len(tc.calls) != 0 {
+				editText = "ok"
+			}
+			checkReplies(tc.toast, editText)
 		})
 	}
 }
