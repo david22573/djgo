@@ -28,6 +28,13 @@ type daemon struct {
 	titles *titleCache
 	bans   *banList
 
+	// Commands acquire lifeMu after mu. A continuation may take lifeMu,
+	// but must never acquire mu. Generation changes require both locks.
+	lifeMu  sync.Mutex
+	gen     uint64
+	ipcGen  uint64
+	instPid int
+
 	snapMu      sync.Mutex
 	snapFlight  bool
 	lastGood    *Snapshot
@@ -35,22 +42,44 @@ type daemon struct {
 	lastSnapAt  time.Time
 }
 
-func (d *daemon) connect() error {
+func (d *daemon) bumpGen(pid int) {
+	d.gen++
+	d.instPid = pid
+	d.ipcGen = d.gen
+}
+
+func (d *daemon) disconnectMPV() {
 	if d.ipc != nil {
+		d.ipc.Close()
+		d.ipc = nil
+	}
+}
+
+func (d *daemon) connect() error {
+	if d.ipc != nil && d.ipcGen == d.gen {
 		select {
 		case <-d.ipc.closed:
-			d.ipc = nil
 		default:
 			return nil
 		}
 	}
+	d.lifeMu.Lock()
+	defer d.lifeMu.Unlock()
+	if err := d.connectMPV(); err != nil {
+		return err
+	}
+	d.bumpGen(0) // Adopt an existing mpv whose PID we did not get from startMPV.
+	return nil
+}
+
+// connectMPV attaches the IPC client with both mu and lifeMu held.
+func (d *daemon) connectMPV() error {
+	d.disconnectMPV()
 	if !socketAlive(d.sock) {
-		d.ipc = nil
 		return fmt.Errorf("mpv not running (no socket %s) — dj start [playlist.m3u]", d.sock)
 	}
 	c, err := dialIPC(d.sock)
 	if err != nil {
-		d.ipc = nil
 		return fmt.Errorf("mpv not running (no socket %s) — dj start [playlist.m3u]", d.sock)
 	}
 	d.ipc = c
@@ -80,7 +109,23 @@ func ctxTimeout(dur time.Duration) (context.Context, context.CancelFunc) {
 func (d *daemon) playlist(c *ipcClient) ([]playlistEntry, error) {
 	ctx, cancel := ctxTimeout(5 * time.Second)
 	defer cancel()
-	raw, err := c.Prop(ctx, "playlist")
+	return readPlaylist(ctx, c)
+}
+
+type mpvRawProperties interface {
+	Prop(context.Context, string) (json.RawMessage, error)
+}
+
+func readPlaylist(ctx context.Context, v mpvView) ([]playlistEntry, error) {
+	var raw json.RawMessage
+	var err error
+	if props, ok := v.(mpvRawProperties); ok {
+		raw, err = props.Prop(ctx, "playlist")
+	} else {
+		var playlist string
+		playlist, err = v.PropString(ctx, "playlist")
+		raw = json.RawMessage(playlist)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -234,10 +279,8 @@ func (d *daemon) prepareAdd(query string) (string, error) {
 }
 
 func (d *daemon) handle(req ctlRequest) (ctlReply, func(ctlReply) ctlReply) {
-	// stop and jump each end with a bounded wait that does not need the daemon
-	// lock: quit's socket teardown (up to 5s) and mpv actually applying a new
-	// playlist-pos. Returning a continuation runs that wait outside d.mu so
-	// one slow teardown cannot stall every other verb.
+	// Run executes socket teardown and jump verification after releasing mu.
+	// Only teardown needs lifeMu, to serialize socket cleanup with start.
 	switch req.Cmd {
 	case "stop":
 		rep, after := d.stopBegin(req.ID)
@@ -531,6 +574,68 @@ func (d *daemon) remove(ns string) (string, error) {
 	return fmt.Sprintf("removed #%d: %s", n, title), nil
 }
 
+type jumpTarget struct {
+	Idx   int
+	File  string
+	Title string
+}
+
+var (
+	errJumpTimeout     = errors.New("timed out verifying jump")
+	errJumpTargetMoved = errors.New("playlist entry changed")
+)
+
+func jumpPosition(ctx context.Context, v mpvView) (int, error) {
+	props, ok := v.(mpvRawProperties)
+	if !ok {
+		return v.PropInt(ctx, "playlist-pos")
+	}
+	raw, err := props.Prop(ctx, "playlist-pos")
+	if err != nil {
+		return -1, err
+	}
+	// A null position must not be decoded as position zero.
+	var pos *int
+	if err := json.Unmarshal(raw, &pos); err != nil {
+		return -1, err
+	}
+	if pos == nil {
+		return -1, errors.New("playlist position unavailable")
+	}
+	return *pos, nil
+}
+
+func verifyJump(v mpvView, want jumpTarget, budget time.Duration) (int, error) {
+	ctx, cancel := ctxTimeout(budget)
+	defer cancel()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	actual := -1
+	for ctx.Err() == nil {
+		if cur, err := jumpPosition(ctx, v); err == nil {
+			actual = cur
+			if cur == want.Idx {
+				pl, err := readPlaylist(ctx, v)
+				if ctx.Err() != nil {
+					return actual, errJumpTimeout
+				}
+				if err != nil {
+					return actual, fmt.Errorf("read playlist: %w", err)
+				}
+				if cur < 0 || cur >= len(pl) || pl[cur].Filename != want.File {
+					return actual, errJumpTargetMoved
+				}
+				return actual, nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	return actual, errJumpTimeout
+}
+
 func (d *daemon) jumpBegin(id int, ns string) (ctlReply, func(ctlReply) ctlReply) {
 	var n int
 	if _, err := fmt.Sscanf(strings.TrimSpace(ns), "%d", &n); err != nil || n < 1 {
@@ -547,8 +652,13 @@ func (d *daemon) jumpBegin(id int, ns string) (ctlReply, func(ctlReply) ctlReply
 	if n > len(pl) {
 		return ctlReply{ID: id, Err: fmt.Sprintf("no track #%d", n)}, nil
 	}
+	entry := pl[n-1]
+	want := jumpTarget{Idx: n - 1, File: entry.Filename, Title: d.titleOf(entry)}
+	if want.Title == "" {
+		want.Title = want.File
+	}
 	ctx, cancel := ctxTimeout(10 * time.Second)
-	_, errstr, cerr := c.Call(ctx, "set_property", "playlist-pos", n-1)
+	_, errstr, cerr := c.Call(ctx, "set_property", "playlist-pos", want.Idx)
 	cancel()
 	if cerr != nil {
 		return ctlReply{ID: id, Err: cerr.Error()}, nil
@@ -557,20 +667,16 @@ func (d *daemon) jumpBegin(id int, ns string) (ctlReply, func(ctlReply) ctlReply
 		return ctlReply{ID: id, Err: errstr}, nil
 	}
 	return ctlReply{ID: id}, func(rep ctlReply) ctlReply {
-		// poll for mpv to actually move instead of a blind sleep, and persist
-		// the snapshot here so the wait never runs under the daemon lock
-		deadline := time.Now().Add(600 * time.Millisecond)
-		for time.Now().Before(deadline) {
-			pctx, pcancel := ctxTimeout(time.Second)
-			cur, _ := c.PropInt(pctx, "playlist-pos")
-			pcancel()
-			if cur == n-1 {
-				break
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
+		// The captured connection stays bound to the original mpv instance.
+		actual, err := verifyJump(c, want, 600*time.Millisecond)
 		d.snapshotWith(c)
-		rep.Out = fmt.Sprintf("jumped to #%d", n)
+		if err == nil {
+			rep.Out = fmt.Sprintf("jumped to #%d: %s", n, want.Title)
+		} else if actual < 0 {
+			rep.Err = fmt.Sprintf("jumped: position unavailable, expected #%d (%v)", n, err)
+		} else {
+			rep.Err = fmt.Sprintf("jumped: position is #%d, expected #%d (%v)", actual+1, n, err)
+		}
 		return rep
 	}
 }
@@ -707,69 +813,75 @@ func (d *daemon) save(path string) (string, error) {
 }
 
 func (d *daemon) start(playlist string) (string, error) {
-	pid, err := startMPV(playlist)
+	d.lifeMu.Lock()
+	defer d.lifeMu.Unlock()
+	pid, err := startMPV(d.sock, playlist)
+	if pid != 0 {
+		// A spawned mpv can bind late even when its startup wait times out.
+		d.bumpGen(pid)
+		d.disconnectMPV()
+	}
 	if err != nil {
 		if errors.Is(err, errAlreadyRunning) {
 			return "", errors.New("mpv already running")
 		}
 		return "", fmt.Errorf("mpv failed to start: %v (see %s)", err, mpvLogPath())
 	}
-	d.ipc = nil
-	if err := d.connect(); err != nil {
+	if err := d.connectMPV(); err != nil {
 		return "", err
 	}
 	d.persistSnapshot(d.ipc, playlist == "", "")
 	if d.ipc != nil {
 		go d.prefetchTitles(d.ipc)
 	}
-	return fmt.Sprintf("mpv up (pid %d)", pid), nil
+	return fmt.Sprintf("mpv up (pid %d)", d.instPid), nil
 }
 
 func (d *daemon) stopBegin(id int) (ctlReply, func(ctlReply) ctlReply) {
-	if d.ipc != nil {
-		select {
-		case <-d.ipc.closed:
-			d.ipc = nil
-		default:
-		}
-	}
-	if d.ipc == nil {
-		// the control daemon can outlive an mpv restart: reconnect before
-		// deciding there is nothing to quit.
-		if c, err := d.client(); err == nil {
-			d.ipc = c
-		}
-	}
-	quit := false
-	var saveErr error
-	if d.ipc != nil {
-		// autosave before the queue evaporates
-		autosave := filepath.Join(playlistDir(), ".autosave.m3u")
-		saveErr = d.saveQuiet(autosave)
-		ctx, cancel := ctxTimeout(3 * time.Second)
-		_, _, _ = d.ipc.Call(ctx, "quit")
-		cancel()
-		d.ipc = nil
-		quit = true
-	}
-	sock := d.sock
-	if !quit {
-		// callers below finish the reply; the socket wait is still skipped when
-		// there was nothing to quit, matching the old fast path
+	c, err := d.client()
+	if err != nil {
 		return ctlReply{ID: id, Out: "mpv stopped"}, nil
 	}
+	d.lifeMu.Lock()
+	// Autosave before the queue evaporates.
+	autosave := filepath.Join(playlistDir(), ".autosave.m3u")
+	saveErr := d.saveQuiet(autosave)
+	ctx, cancel := ctxTimeout(3 * time.Second)
+	_, _, _ = c.Call(ctx, "quit")
+	cancel()
+	d.bumpGen(0)
+	d.disconnectMPV()
+	gen, sock := d.gen, d.sock
+	d.lifeMu.Unlock()
+
 	return ctlReply{ID: id}, func(rep ctlReply) ctlReply {
-		// this loop can take up to 5s; it must NOT hold the daemon lock
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) && socketAlive(sock) {
-			time.Sleep(100 * time.Millisecond)
+		d.lifeMu.Lock()
+		defer d.lifeMu.Unlock()
+		if d.gen != gen {
+			return ctlReply{ID: rep.ID, Err: "stop superseded by a newer mpv"}
 		}
-		if socketAlive(sock) {
-			rep.Out = ""
-			rep.Err = errors.Join(errors.New("mpv still running after quit"), saveErr).Error()
-			return rep
+		ctx, cancel := ctxTimeout(5 * time.Second)
+		defer cancel()
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for probeMPVSocket(ctx, sock) == nil && ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+			case <-ticker.C:
+			}
 		}
-		_ = os.Remove(sock) // nothing holds it, so this is a stale file
+		if ctx.Err() != nil {
+			return ctlReply{ID: rep.ID, Err: errors.Join(errors.New("mpv still running after quit"), saveErr).Error()}
+		}
+		if d.gen != gen {
+			return ctlReply{ID: rep.ID, Err: "stop superseded by a newer mpv"}
+		}
+		if err := clearStaleSock(sock); err != nil {
+			if errors.Is(err, errAlreadyRunning) {
+				err = errors.New("mpv still running after quit")
+			}
+			return ctlReply{ID: rep.ID, Err: errors.Join(err, saveErr).Error()}
+		}
 		rep.Out = "mpv stopped"
 		if saveErr != nil {
 			rep.Err = saveErr.Error()

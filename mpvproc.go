@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -11,23 +14,59 @@ import (
 
 // socketAlive dials the mpv IPC socket: a connect succeeds only if mpv holds it.
 func socketAlive(sock string) bool {
-	conn, err := net.DialTimeout("unix", sock, 400*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	conn.Close()
-	return true
+	return probeMPVSocket(context.Background(), sock) == nil
 }
 
-// startMPV launches mpv detached (own session), logging to the mpv log file,
-// and waits for its IPC socket to appear.
-func startMPV(playlist string) (int, error) {
-	sock := mpvSock()
-	if socketAlive(sock) {
-		return 0, errAlreadyRunning
+func probeMPVSocket(ctx context.Context, sock string) error {
+	dialer := net.Dialer{Timeout: 400 * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "unix", sock)
+	if err == nil {
+		conn.Close()
 	}
-	if _, err := os.Stat(sock); err == nil {
-		os.Remove(sock) // stale socket from a dead mpv
+	return err
+}
+
+// clearStaleSock must run with the daemon's lifeMu held.
+func clearStaleSock(sock string) error {
+	info, err := os.Lstat(sock)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	err = probeMPVSocket(context.Background(), sock)
+	switch {
+	case err == nil:
+		return errAlreadyRunning
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case !errors.Is(err, syscall.ECONNREFUSED):
+		return err
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("mpv socket path %s is not a socket", sock)
+	}
+	current, err := os.Lstat(sock)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, current) {
+		return errAlreadyRunning
+	}
+	if err := os.Remove(sock); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// startMPV launches mpv detached, then waits for its IPC socket with lifeMu held.
+func startMPV(sock, playlist string) (int, error) {
+	if err := clearStaleSock(sock); err != nil {
+		return 0, err
 	}
 	if err := os.MkdirAll(filepath.Dir(mpvLogPath()), 0o755); err != nil {
 		return 0, err
