@@ -1,6 +1,10 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -94,42 +98,56 @@ func TestBotVideoID(t *testing.T) {
 	}
 }
 
-// Live integration: /find must reach the real daemon and parse real hits.
-// Opt-in only (DJGO_LIVE=1) so a normal `go test` never touches a live daemon.
+// /find uses a scratch daemon for this opt-in YouTube search.
 func TestHandleBotCommandFindLive(t *testing.T) {
 	if os.Getenv("DJGO_LIVE") != "1" {
-		t.Skip("set DJGO_LIVE=1 to run against the live daemon")
+		t.Skip("set DJGO_LIVE=1 to run a real search in the scratch rig")
 	}
-	raw := callCtl("search", []string{"daft punk veridis quo"}, 60*time.Second)
-	hits := parseFindHits(raw)
-	if len(hits) == 0 {
-		t.Fatalf("daemon search returned no parseable hits: %q", raw)
+	rigEnv(t)
+	liveGuard(t)
+	startRig(t)
+	sock := startRigDaemon(t)
+
+	oldCtl := botCtl
+	defer func() { botCtl = oldCtl }()
+	// Dial the daemon this test started, with no automatic daemon startup.
+	botCtl = func(cmd string, args []string, timeout time.Duration) string {
+		out, err := controlCall(sock, cmd, args, timeout)
+		if err != nil {
+			t.Fatalf("scratch daemon %s: %v", cmd, err)
+		}
+		return out
 	}
 
 	txt, markup := handleBotCommand("/find daft punk veridis quo")
-	if !strings.Contains(txt, "1.") {
-		t.Fatalf("reply not numbered: %q", txt)
-	}
-	if markup == nil {
-		t.Fatal("no keyboard produced")
-	}
 	kb, ok := markup.(map[string]any)
 	if !ok {
-		t.Fatalf("markup is %T not map", markup)
+		t.Fatalf("search reply %q has no inline keyboard: %#v", txt, markup)
 	}
 	rows, ok := kb["inline_keyboard"].([][]map[string]any)
-	if !ok || len(rows) == 0 || len(rows[0]) != len(hits) {
-		t.Fatalf("expected %d buttons, got %#v", len(hits), kb["inline_keyboard"])
+	if !ok || len(rows) != 1 || len(rows[0]) == 0 {
+		t.Fatalf("search reply %q has an invalid inline keyboard: %#v", txt, kb)
 	}
-	if got := rows[0][0]["callback_data"]; got != "q:"+hits[0].id {
-		t.Fatalf("first button data %v, want q:%s", got, hits[0].id)
+	lines := strings.Split(strings.TrimSpace(txt), "\n")
+	if len(lines) != len(rows[0])+1 {
+		t.Fatalf("search reply %q does not match its %d buttons", txt, len(rows[0]))
 	}
-	t.Logf("verified %d hits, first: %s / %s", len(hits), hits[0].id, hits[0].title)
+	for i, button := range rows[0] {
+		number := fmt.Sprint(i + 1)
+		data, _ := button["callback_data"].(string)
+		id, queue := strings.CutPrefix(data, "q:")
+		if !queue || !botVideoID(id) || button["text"] != number || !strings.HasPrefix(lines[i+1], number+". ") {
+			t.Errorf("invalid search result %q with button %#v", lines[i+1], button)
+		}
+	}
 }
 
 // The single hardest requirement: bare chat text must NEVER reach yt-dlp or the
 // daemon. If this regresses, a stray sentence becomes a queued song.
 func TestBareTextNeverResolvesToSong(t *testing.T) {
+	rigEnv(t)
+	fallback := serveFakeCtl(t)
+	defer fallback.wantCalls(t)
 	for _, in := range []string{
 		"play something by kodak black",
 		"kodak black no flockin",
@@ -138,28 +156,138 @@ func TestBareTextNeverResolvesToSong(t *testing.T) {
 		"",
 		"   ",
 	} {
-		out, markup := handleBotCommand(in)
-		if !strings.Contains(out, "not a command") && !strings.Contains(out, "DJ bot") {
-			t.Fatalf("input %q was not refused/hinted, got %q", in, out)
-		}
-		if markup != nil {
-			// the menu keyboard is fine, but no result payload may be produced
-			if kb, ok := markup.(map[string]any); ok {
-				if _, has := kb["inline_keyboard"]; !has {
-					t.Fatalf("input %q returned unexpected markup %#v", in, markup)
+		t.Run(fmt.Sprintf("%q", in), func(t *testing.T) {
+			rec := recordBotCtl(t)
+			out, markup := handleBotCommand(in)
+			rec.wantCalls(t)
+			if !strings.Contains(out, "not a command") && !strings.Contains(out, "DJ bot") {
+				t.Fatalf("input %q was not refused/hinted, got %q", in, out)
+			}
+			if markup != nil {
+				// The menu keyboard is allowed for bare text.
+				if kb, ok := markup.(map[string]any); ok {
+					if _, has := kb["inline_keyboard"]; !has {
+						t.Fatalf("input %q returned unexpected markup %#v", in, markup)
+					}
 				}
 			}
-		}
+		})
 	}
 }
 
-// Every slash command must route to a daemon verb without resolving bare text.
 func TestSlashCommandsAreDistinct(t *testing.T) {
-	for _, in := range []string{"/help", "/now", "/list", "/skip", "/pause", "/play", "/status", "/vol", "/restore"} {
-		out, _ := handleBotCommand(in)
-		if strings.Contains(out, "not a command") {
-			t.Fatalf("%q was treated as bare text: %q", in, out)
-		}
+	rigEnv(t)
+	fallback := serveFakeCtl(t)
+	defer fallback.wantCalls(t)
+	for _, tc := range []struct {
+		input string
+		verb  string
+		args  []string
+	}{
+		{input: "/now", verb: "now"},
+		{input: "/list", verb: "list"},
+		{input: "/ls", verb: "list"},
+		{input: "/add song title", verb: "add", args: []string{"song", "title"}},
+		{input: "/find song title", verb: "search", args: []string{"song", "title"}},
+		{input: "/search song title", verb: "search", args: []string{"song", "title"}},
+		{input: "/rm 2", verb: "rm", args: []string{"2"}},
+		{input: "/pos 3", verb: "pos", args: []string{"3"}},
+		{input: "/skip", verb: "skip"},
+		{input: "/pause", verb: "pause"},
+		{input: "/play", verb: "play"},
+		{input: "/vol", verb: "vol"},
+		{input: "/volume -10", verb: "vol", args: []string{"-10"}},
+		{input: "/save", verb: "save"},
+		{input: "/restore", verb: "restore"},
+		{input: "/ban song title", verb: "ban", args: []string{"song", "title"}},
+		{input: "/bans", verb: "bans"},
+		{input: "/unban 1", verb: "unban", args: []string{"1"}},
+		{input: "/startmpv saved.m3u", verb: "start", args: []string{"saved.m3u"}},
+		{input: "/stop", verb: "stop"},
+		{input: "/kill", verb: "stop"},
+		{input: "/status", verb: "status"},
+		{input: "/help"},
+		{input: "/start"},
+		{input: "/menu"},
+		{input: "skip it please"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			rec := recordBotCtl(t)
+			out, _ := handleBotCommand(tc.input)
+			if tc.verb == "" {
+				rec.wantCalls(t)
+				return
+			}
+			rec.wantCalls(t, recordedCtlCall{cmd: tc.verb, args: tc.args})
+			if out != "ok" {
+				t.Errorf("reply = %q, want %q", out, "ok")
+			}
+		})
+	}
+}
+
+func TestHandleCallbackRoutes(t *testing.T) {
+	rigEnv(t)
+	for _, tc := range []struct {
+		name  string
+		data  string
+		toast string
+		calls []recordedCtlCall
+	}{
+		{"queue result", "q:UE_-obgiWm0", "queueing…", []recordedCtlCall{{"add", []string{"https://www.youtube.com/watch?v=UE_-obgiWm0"}}}},
+		{"volume", "vol:-10", "volume", []recordedCtlCall{{"vol", []string{"-10"}}}},
+		{"restore", "restore", "restoring…", []recordedCtlCall{{cmd: "restore"}}},
+		{"invalid video ID", "q:invalid", "unknown", nil},
+		{"unknown button", "bogus", "unknown", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := serveFakeCtl(t)
+			type request struct {
+				path string
+				body struct {
+					CallbackID string `json:"callback_query_id"`
+					ChatID     int64  `json:"chat_id"`
+					MessageID  int    `json:"message_id"`
+					Text       string `json:"text"`
+				}
+			}
+			requests := make(chan request, 2)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got := request{path: r.URL.Path}
+				if r.Method != http.MethodPost {
+					t.Errorf("Telegram request method = %q, want POST", r.Method)
+				}
+				if err := json.NewDecoder(r.Body).Decode(&got.body); err != nil {
+					t.Errorf("decode Telegram request: %v", err)
+				}
+				select {
+				case requests <- got:
+				default:
+					t.Error("unexpected extra Telegram request")
+				}
+				fmt.Fprint(w, `{"ok":true,"result":true}`)
+			}))
+			t.Cleanup(server.Close)
+			client := &tgClient{base: server.URL + "/", http: server.Client()}
+			msg := &tgMessage{MessageID: 7}
+			msg.Chat.ID = 42
+			client.handleCallback(&tgCallbackQuery{ID: "tap", Data: tc.data, Message: msg}, map[string]bool{"42": true})
+
+			rec.wantCalls(t, tc.calls...)
+			if got, want := len(requests), 1+len(tc.calls); got != want {
+				t.Fatalf("Telegram requests = %d, want %d", got, want)
+			}
+			ack := <-requests
+			if ack.path != "/answerCallbackQuery" || ack.body.CallbackID != "tap" || ack.body.Text != tc.toast {
+				t.Errorf("unexpected callback answer: %+v", ack)
+			}
+			if len(tc.calls) != 0 {
+				edit := <-requests
+				if edit.path != "/editMessageText" || edit.body.ChatID != 42 || edit.body.MessageID != 7 || edit.body.Text != "ok" {
+					t.Errorf("unexpected message edit: %+v", edit)
+				}
+			}
+		})
 	}
 }
 

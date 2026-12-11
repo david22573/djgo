@@ -270,6 +270,8 @@ func findReply(out string) (string, any) {
 	return b.String(), map[string]any{"inline_keyboard": [][]map[string]any{row}}
 }
 
+var botCtl = callCtl
+
 // handleBotCommand returns the reply text and an optional keyboard; a nil
 // keyboard means "use the main menu".
 func handleBotCommand(text string) (string, any) {
@@ -287,65 +289,65 @@ func handleBotCommand(text string) (string, any) {
 	case "/start", "/help", "/menu":
 		return botHelp, nil
 	case "/now":
-		return callCtl("now", nil, 10*time.Second), nil
+		return botCtl("now", nil, 10*time.Second), nil
 	case "/list", "/ls":
-		return callCtl("list", nil, 15*time.Second), nil
+		return botCtl("list", nil, 15*time.Second), nil
 	case "/add":
 		if len(args) == 0 {
 			return "usage: /add <song name or youtube url>", nil
 		}
 		// the daemon answers "queued: <title>" — pass it through verbatim
-		return callCtl("add", args, 180*time.Second), nil
+		return botCtl("add", args, 180*time.Second), nil
 	case "/find", "/search":
 		if len(args) == 0 {
 			return "usage: /find <words>", nil
 		}
-		return findReply(callCtl("search", args, 55*time.Second)) // > daemon's 45s ytSearch ctx
+		return findReply(botCtl("search", args, 55*time.Second)) // > daemon's 45s ytSearch ctx
 	case "/rm":
 		if len(args) == 0 {
 			return "usage: /rm <n>", nil
 		}
-		return callCtl("rm", args[:1], 15*time.Second), nil
+		return botCtl("rm", args[:1], 15*time.Second), nil
 	case "/pos":
 		if len(args) == 0 {
 			return "usage: /pos <n>", nil
 		}
-		return callCtl("pos", args[:1], 15*time.Second), nil
+		return botCtl("pos", args[:1], 15*time.Second), nil
 	case "/skip":
 		// the daemon's skip reply already re-reads media-title: asking for
 		// "now" here raced the freshly loading track
-		return callCtl("skip", nil, 15*time.Second), nil
+		return botCtl("skip", nil, 15*time.Second), nil
 	case "/pause":
-		return callCtl("pause", nil, 10*time.Second), nil
+		return botCtl("pause", nil, 10*time.Second), nil
 	case "/play":
-		return callCtl("play", nil, 10*time.Second), nil
+		return botCtl("play", nil, 10*time.Second), nil
 	case "/vol", "/volume":
 		if len(args) == 0 {
-			return callCtl("vol", nil, 10*time.Second), nil
+			return botCtl("vol", nil, 10*time.Second), nil
 		}
-		return callCtl("vol", args[:1], 10*time.Second), nil
+		return botCtl("vol", args[:1], 10*time.Second), nil
 	case "/save":
-		return callCtl("save", nil, 30*time.Second), nil
+		return botCtl("save", nil, 30*time.Second), nil
 	case "/restore":
-		return callCtl("restore", nil, 90*time.Second), nil
+		return botCtl("restore", nil, 90*time.Second), nil
 	case "/ban":
 		if len(args) == 0 {
 			return "usage: /ban <n> to ban a queue track, or /ban <Dior> to ban by name", nil
 		}
-		return callCtl("ban", args, 90*time.Second), nil
+		return botCtl("ban", args, 90*time.Second), nil
 	case "/bans":
-		return callCtl("bans", nil, 10*time.Second), nil
+		return botCtl("bans", nil, 10*time.Second), nil
 	case "/unban":
 		if len(args) == 0 {
 			return "usage: /unban <n>   (n from /bans)", nil
 		}
-		return callCtl("unban", args[:1], 10*time.Second), nil
+		return botCtl("unban", args[:1], 10*time.Second), nil
 	case "/startmpv":
-		return callCtl("start", args, 60*time.Second), nil
+		return botCtl("start", args, 60*time.Second), nil
 	case "/stop", "/kill":
-		return callCtl("stop", nil, 30*time.Second), nil
+		return botCtl("stop", nil, 30*time.Second), nil
 	case "/status":
-		return callCtl("status", nil, 10*time.Second), nil
+		return botCtl("status", nil, 10*time.Second), nil
 	}
 	// bare chat text must never hit yt-dlp: a stray sentence once queued a song
 	return "⚠️ not a command — nothing queued.\nUse /add <song or url> to queue music, /help for the list.", nil

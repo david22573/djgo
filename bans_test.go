@@ -8,12 +8,12 @@ import (
 
 func TestNormalizeTitle(t *testing.T) {
 	cases := map[string]string{
-		"Pop Smoke - Dior (Official Audio)":                    "pop smoke - dior",
-		"21 Savage - Bank Account (Official Audio)":            "21 savage - bank account",
-		"Kendrick Lamar - King Kunta":                          "kendrick lamar - king kunta",
+		"Pop Smoke - Dior (Official Audio)":                                            "pop smoke - dior",
+		"21 Savage - Bank Account (Official Audio)":                                    "21 savage - bank account",
+		"Kendrick Lamar - King Kunta":                                                  "kendrick lamar - king kunta",
 		"Rich Gang - Lifestyle (Official Music Video) ft. Young Thug, Rich Homie Quan": "rich gang - lifestyle ft. young thug, rich homie quan",
-		"Kodak Black - Calling My Spirit [Official Video]":     "kodak black - calling my spirit",
-		"Travis Scott - FE!N ft. Playboi Carti":                "travis scott - fe!n ft. playboi carti",
+		"Kodak Black - Calling My Spirit [Official Video]":                             "kodak black - calling my spirit",
+		"Travis Scott - FE!N ft. Playboi Carti":                                        "travis scott - fe!n ft. playboi carti",
 	}
 	for in, want := range cases {
 		if got := normalizeTitle(in); got != want {
@@ -75,7 +75,7 @@ func TestVideoIDFromURL(t *testing.T) {
 		"https://youtu.be/goYgHnsQdtY":                     "goYgHnsQdtY",
 		"https://youtu.be/goYgHnsQdtY?si=abc":              "goYgHnsQdtY",
 		"https://www.youtube.com/shorts/goYgHnsQdtY":       "goYgHnsQdtY",
-		"not a url":                                        "",
+		"not a url": "",
 	}
 	for in, want := range cases {
 		if got := videoIDFromURL(in); got != want {

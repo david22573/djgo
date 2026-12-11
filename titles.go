@@ -15,10 +15,11 @@ import (
 // actually loads an entry, so queued-but-never-played tracks (and anything
 // restored from a playlist file) otherwise show "(loading) url" or "unknown".
 type titleCache struct {
-	mu   sync.Mutex
-	m    map[string]string
-	path string
-	sem  chan struct{} // bounds concurrent yt-dlp calls
+	mu        sync.Mutex
+	m         map[string]string
+	path      string
+	sem       chan struct{} // bounds concurrent yt-dlp calls
+	resolveFn func(url string) string
 }
 
 func newTitleCache(path string) *titleCache {
@@ -63,8 +64,7 @@ func (t *titleCache) set(url, title string) {
 	}
 }
 
-// resolve runs yt-dlp for one URL (no search) and caches the title. The ctx
-// bounds the subprocess so a hung yt-dlp cannot hold a semaphore slot forever.
+// resolve looks up one URL and caches the title.
 func (t *titleCache) resolve(url string) string {
 	if got := t.get(url); got != "" {
 		return got
@@ -74,16 +74,28 @@ func (t *titleCache) resolve(url string) string {
 	if got := t.get(url); got != "" { // another goroutine won the race
 		return got
 	}
+	title := t.lookupTitle(url)
+	if title == "" || title == "unknown" {
+		return ""
+	}
+	t.set(url, title)
+	return title
+}
+
+func (t *titleCache) lookupTitle(url string) string {
+	if t.resolveFn != nil {
+		return t.resolveFn(url)
+	}
+	return resolveViaYTDLP(url)
+}
+
+// The deadline bounds how long yt-dlp can hold a semaphore slot.
+func resolveViaYTDLP(url string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "yt-dlp", "--no-warnings", "--get-title", "--no-playlist", url).Output()
 	if err != nil {
 		return ""
 	}
-	title := strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0])
-	if title == "" || title == "unknown" {
-		return ""
-	}
-	t.set(url, title)
-	return title
+	return strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0])
 }
