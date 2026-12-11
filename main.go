@@ -11,6 +11,7 @@ import (
 const helpText = `usage: dj <cmd>
   now | list | add <url|words> | rm <n> | pos <n>
   skip | pause | play | vol [0-100|+10|-10] | search <words>
+  ban <n|words> | unban <n> | bans
   save [file.m3u] | start [m3u] | stop | status
   restore | bot | daemon`
 
@@ -24,12 +25,14 @@ var aliases = map[string]string{
 	"save": "save", "start": "start", "stop": "stop", "kill": "stop",
 	"status": "status", "restore": "restore",
 	"vol": "vol", "volume": "vol", "search": "search", "find": "search",
+	"ban": "ban", "unban": "unban", "bans": "bans",
 }
 
 // per-verb deadlines: search resolution and mpv launch need more than a query
 var slowVerbs = map[string]time.Duration{
 	"add": 180 * time.Second, "start": 60 * time.Second, "restore": 90 * time.Second,
 	"stop": 30 * time.Second, "save": 30 * time.Second, "search": 60 * time.Second,
+	"ban": 90 * time.Second,
 }
 
 func die(msg string) {

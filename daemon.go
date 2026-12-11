@@ -26,6 +26,7 @@ type daemon struct {
 	mu     sync.Mutex // one command at a time => single writer to mpv
 	ipc    *ipcClient
 	titles *titleCache
+	bans   *banList
 }
 
 func (d *daemon) connect() error {
@@ -185,6 +186,29 @@ func (d *daemon) resolveOutsideMu(req ctlRequest) (ctlRequest, *ctlReply) {
 			return req, &ctlReply{ID: req.ID, Err: err.Error()}
 		}
 		return req, &ctlReply{ID: req.ID, Out: out}
+	case "ban":
+		// "ban 93" is a queue number and needs no lookup; "ban Dior" resolves
+		// like an add so the ban can pin the real video id.
+		if len(req.Args) == 0 {
+			return req, &ctlReply{ID: req.ID, Err: "usage: dj ban <n|words>"}
+		}
+		if _, err := strconv.Atoi(strings.TrimSpace(req.Args[0])); err == nil {
+			return req, nil
+		}
+		query := strings.Join(req.Args, " ")
+		if strings.HasPrefix(query, "http") {
+			// a url needs no search: the caller's own title cache names it
+			return req, nil
+		}
+		id, title, err := ytResolve(query)
+		if err != nil {
+			return req, &ctlReply{ID: req.ID, Err: "no match for: " + query}
+		}
+		if d.titles != nil && title != "" {
+			d.titles.set("https://www.youtube.com/watch?v="+id, title)
+		}
+		req.Args = []string{"https://www.youtube.com/watch?v=" + id + "	" + title}
+		return req, nil
 	}
 	return req, nil
 }
@@ -279,6 +303,18 @@ func (d *daemon) dispatch(cmd string, args []string) (string, error) {
 		return d.stop()
 	case "restore":
 		return d.restore()
+	case "ban":
+		if len(args) == 0 {
+			return "", errors.New("usage: dj ban <n|words>   (n = number from dj list)")
+		}
+		return d.banEntry(args)
+	case "unban":
+		if len(args) == 0 {
+			return d.bansList()
+		}
+		return d.unban(args[0])
+	case "bans":
+		return d.bansList()
 	default:
 		return "", fmt.Errorf("unknown command %q", cmd)
 	}
@@ -427,6 +463,16 @@ func (d *daemon) add(query string) (string, error) {
 		}
 	} else if d.titles != nil && d.titles.get(url) == "" {
 		go d.titles.resolve(url) // raw url: resolve in the background
+	}
+	// a ban must refuse the add before mpv ever sees the url
+	if d.bans != nil {
+		title := ""
+		if d.titles != nil {
+			title = d.titles.get(url)
+		}
+		if e := d.bans.match(title, url); e != nil {
+			return "", errors.New(bannedBrief(*e))
+		}
 	}
 	ctx, cancel := ctxTimeout(30 * time.Second)
 	defer cancel()
@@ -767,6 +813,22 @@ func (d *daemon) restore() (string, error) {
 		fallback = " (from .autosave.m3u)"
 	}
 	tmp := filepath.Join(playlistDir(), ".restore.m3u")
+	if d.bans != nil {
+		// a restore must never resurrect a banned track
+		keep := make([]Track, 0, len(snap.Tracks))
+		for _, t := range snap.Tracks {
+			if d.bans.match(t.Title, t.URL) != nil {
+				continue
+			}
+			keep = append(keep, t)
+		}
+		if len(keep) != len(snap.Tracks) {
+			if snap.Pos >= len(keep) && len(keep) > 0 {
+				snap.Pos = len(keep) - 1
+			}
+			snap.Tracks = keep
+		}
+	}
 	if err := writeM3U(tmp, snap.Tracks); err != nil {
 		return "", err
 	}
@@ -975,7 +1037,9 @@ func (d *daemon) autosaveLoop() {
 }
 
 func runDaemon() error {
-	d := &daemon{sock: mpvSock(), ctl: ctlSock(), titles: newTitleCache(filepath.Join(homeDir(), ".dj", "titles.json"))}
+	d := &daemon{sock: mpvSock(), ctl: ctlSock(),
+		titles: newTitleCache(filepath.Join(homeDir(), ".dj", "titles.json")),
+		bans:   newBanList(filepath.Join(homeDir(), ".dj", "bans.json"))}
 	if err := d.Run(); err != nil {
 		return err
 	}

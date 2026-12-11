@@ -166,6 +166,9 @@ const botHelp = `🎧 DJ bot
 /vol — show volume, /vol 40 | /vol +10 | /vol -10
 /save — dump queue to m3u
 /restore — bring back the saved queue
+/ban <n|words> — never queue this again (drops it now)
+/bans — show the ban list
+/unban <n> — lift a ban
 /startmpv [m3u] — launch mpv
 /stop — kill mpv
 /status — mpv alive?`
@@ -176,6 +179,7 @@ var botCommands = [][2]string{
 	{"rm", "remove track by number"}, {"pos", "jump to a track"}, {"skip", "skip current"},
 	{"pause", "pause"}, {"play", "resume"}, {"vol", "volume 0-100 or +10 / -10"},
 	{"save", "save queue to m3u"}, {"restore", "restore the saved queue"},
+	{"ban", "never queue a track again"}, {"bans", "show the ban list"}, {"unban", "lift a ban by number"},
 	{"startmpv", "launch mpv"}, {"stop", "stop mpv"}, {"status", "is mpv alive"},
 	{"help", "commands"},
 }
@@ -324,6 +328,18 @@ func handleBotCommand(text string) (string, any) {
 		return callCtl("save", nil, 30*time.Second), nil
 	case "/restore":
 		return callCtl("restore", nil, 90*time.Second), nil
+	case "/ban":
+		if len(args) == 0 {
+			return "usage: /ban <n> to ban a queue track, or /ban <Dior> to ban by name", nil
+		}
+		return callCtl("ban", args, 90*time.Second), nil
+	case "/bans":
+		return callCtl("bans", nil, 10*time.Second), nil
+	case "/unban":
+		if len(args) == 0 {
+			return "usage: /unban <n>   (n from /bans)", nil
+		}
+		return callCtl("unban", args[:1], 10*time.Second), nil
 	case "/startmpv":
 		return callCtl("start", args, 60*time.Second), nil
 	case "/stop", "/kill":

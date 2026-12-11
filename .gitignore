@@ -6,3 +6,5 @@
 # local test artifacts
 /test/out/
 *.log
+
+/.planning/
