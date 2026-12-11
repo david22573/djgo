@@ -27,6 +27,12 @@ type daemon struct {
 	ipc    *ipcClient
 	titles *titleCache
 	bans   *banList
+
+	snapMu      sync.Mutex
+	snapFlight  bool
+	lastGood    *Snapshot
+	lastSnapErr error
+	lastSnapAt  time.Time
 }
 
 func (d *daemon) connect() error {
@@ -323,15 +329,15 @@ func (d *daemon) dispatch(cmd string, args []string) (string, error) {
 func (d *daemon) status() (string, error) {
 	c, err := d.client()
 	if err != nil {
-		return "mpv not running", nil
+		return "mpv not running\n" + d.snapshotStatus(), nil
 	}
 	ctx, cancel := ctxTimeout(3 * time.Second)
 	defer cancel()
 	pid, err := c.PropInt(ctx, "pid")
 	if err != nil {
-		return "mpv not running", nil
+		return "mpv not running\n" + d.snapshotStatus(), nil
 	}
-	return fmt.Sprintf("mpv running (pid %d), socket ok", pid), nil
+	return fmt.Sprintf("mpv running (pid %d), socket ok\n%s", pid, d.snapshotStatus()), nil
 }
 
 func (d *daemon) now() (string, error) {
@@ -712,7 +718,7 @@ func (d *daemon) start(playlist string) (string, error) {
 	if err := d.connect(); err != nil {
 		return "", err
 	}
-	d.snapshot()
+	d.persistSnapshot(d.ipc, playlist == "", "")
 	if d.ipc != nil {
 		go d.prefetchTitles(d.ipc)
 	}
@@ -735,10 +741,11 @@ func (d *daemon) stopBegin(id int) (ctlReply, func(ctlReply) ctlReply) {
 		}
 	}
 	quit := false
+	var saveErr error
 	if d.ipc != nil {
 		// autosave before the queue evaporates
 		autosave := filepath.Join(playlistDir(), ".autosave.m3u")
-		_ = d.saveQuiet(autosave)
+		saveErr = d.saveQuiet(autosave)
 		ctx, cancel := ctxTimeout(3 * time.Second)
 		_, _, _ = d.ipc.Call(ctx, "quit")
 		cancel()
@@ -759,11 +766,14 @@ func (d *daemon) stopBegin(id int) (ctlReply, func(ctlReply) ctlReply) {
 		}
 		if socketAlive(sock) {
 			rep.Out = ""
-			rep.Err = "mpv still running after quit"
+			rep.Err = errors.Join(errors.New("mpv still running after quit"), saveErr).Error()
 			return rep
 		}
 		_ = os.Remove(sock) // nothing holds it, so this is a stale file
 		rep.Out = "mpv stopped"
+		if saveErr != nil {
+			rep.Err = saveErr.Error()
+		}
 		return rep
 	}
 }
@@ -780,19 +790,7 @@ func (d *daemon) stop() (string, error) {
 }
 
 func (d *daemon) saveQuiet(path string) error {
-	c, err := d.client()
-	if err != nil {
-		return err
-	}
-	pl, err := d.playlist(c)
-	if err != nil {
-		return err
-	}
-	tracks := make([]Track, 0, len(pl))
-	for _, e := range pl {
-		tracks = append(tracks, Track{URL: e.Filename, Title: d.titleOf(e)})
-	}
-	return writeM3U(path, tracks)
+	return d.persistSnapshot(d.ipc, true, path)
 }
 
 func (d *daemon) restore() (string, error) {
@@ -896,10 +894,7 @@ func (d *daemon) snapshot() {
 	d.snapshotWith(d.ipc)
 }
 
-// snapshotWith persists the queue for a known client. Safe to run off the
-// reply path: it only touches the ipcClient (correlated request ids) and the
-// title cache (own mutex). A slightly stale snapshot is fine; racing the
-// daemon mutex is not.
+// snapshotWith persists the queue for a known client without taking d.mu.
 func (d *daemon) snapshotWith(c *ipcClient) {
 	if c == nil {
 		return
@@ -909,20 +904,136 @@ func (d *daemon) snapshotWith(c *ipcClient) {
 		return
 	default:
 	}
+	d.persistSnapshot(c, false, "")
+}
+
+func (d *daemon) persistSnapshot(c *ipcClient, allowEmpty bool, autosavePath string) error {
+	// An ordinary snapshot can wait for the next tick if a read is in flight.
+	// An explicit empty start or a final save before quit must get its own read.
+	regular := !allowEmpty
+	var started time.Time
+	if regular {
+		if !d.snapMu.TryLock() {
+			return nil
+		}
+		if d.snapFlight {
+			d.snapMu.Unlock()
+			return nil
+		}
+		d.snapFlight = true
+		started = time.Now()
+		d.snapMu.Unlock()
+	}
+
+	r, err := d.readSnapshot(c, allowEmpty)
+
+	d.snapMu.Lock()
+	if regular {
+		d.snapFlight = false
+		if d.lastSnapAt.After(started) {
+			// A start or stop completed while this older read was in flight.
+			d.snapMu.Unlock()
+			return nil
+		}
+	}
+	if err == nil {
+		err = d.commitSnapshot(c, r, autosavePath)
+	}
+	d.lastSnapAt, d.lastSnapErr = time.Now(), err
+	d.snapMu.Unlock()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "snapshot (%s): %v\n", daemonLogPath(), err)
+	}
+	return err
+}
+
+func (d *daemon) readSnapshot(c *ipcClient, allowEmpty bool) (snapRead, error) {
+	r := snapRead{AllowEmpty: allowEmpty}
 	pl, err := d.playlist(c)
 	if err != nil {
-		return
+		return r, fmt.Errorf("read playlist: %w", err)
 	}
-	pos, _ := d.pos(c)
-	paused, _ := d.paused(c)
-	ctx, cancel := ctxTimeout(2 * time.Second)
-	timePos, _ := c.PropFloat(ctx, "time-pos") // unavailable while a track loads
-	cancel()
-	tracks := make([]Track, 0, len(pl))
+	if pl == nil {
+		return r, errors.New("playlist unavailable")
+	}
+	r.Pos, err = snapshotProperty[int](c, "playlist-pos", 3*time.Second)
+	r.PosOK = err == nil
+	if err != nil {
+		return r, err
+	}
+	r.Paused, err = snapshotProperty[bool](c, "pause", 3*time.Second)
+	r.PausedOK = err == nil
+	r.TimePos, err = snapshotProperty[float64](c, "time-pos", 2*time.Second)
+	r.TimePosOK = err == nil
+	r.Tracks = make([]Track, 0, len(pl))
 	for _, e := range pl {
-		tracks = append(tracks, Track{URL: e.Filename, Title: d.titleOf(e)})
+		r.Tracks = append(r.Tracks, Track{URL: e.Filename, Title: d.titleOf(e)})
 	}
-	_ = saveSnapshot(stateFile(), Snapshot{Tracks: tracks, Pos: pos, TimePos: timePos, Paused: paused})
+	return r, nil
+}
+
+// snapshotProperty requires a value. Decoding a JSON null into a scalar
+// directly would silently turn a missing property into a zero value.
+func snapshotProperty[T int | bool | float64](c *ipcClient, name string, timeout time.Duration) (T, error) {
+	ctx, cancel := ctxTimeout(timeout)
+	defer cancel()
+	var zero T
+	raw, err := c.Prop(ctx, name)
+	if err != nil {
+		return zero, fmt.Errorf("read %s: %w", name, err)
+	}
+	var value *T
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return zero, fmt.Errorf("read %s: %w", name, err)
+	}
+	if value == nil {
+		return zero, fmt.Errorf("read %s: property unavailable", name)
+	}
+	return *value, nil
+}
+
+// commitSnapshot runs with snapMu held and no IPC calls.
+func (d *daemon) commitSnapshot(c *ipcClient, r snapRead, autosavePath string) error {
+	select {
+	case <-c.closed:
+		return errConnClosed
+	default:
+	}
+	path := stateFile()
+	if d.lastGood == nil {
+		// A restarted daemon still has a recovery state to protect.
+		if prev, err := loadSnapshot(path); err == nil {
+			d.lastGood = &prev
+		}
+	}
+	s, err := mergePartial(d.lastGood, r)
+	if err != nil {
+		return err
+	}
+	if autosavePath != "" {
+		if err := writeM3U(autosavePath, s.Tracks); err != nil {
+			return fmt.Errorf("save autosave playlist: %w", err)
+		}
+	}
+	if err := saveSnapshot(path, s); err != nil {
+		return fmt.Errorf("save snapshot: %w", err)
+	}
+	d.lastGood = &s
+	return nil
+}
+
+func (d *daemon) snapshotStatus() string {
+	d.snapMu.Lock()
+	at, err := d.lastSnapAt, d.lastSnapErr
+	d.snapMu.Unlock()
+	if at.IsZero() {
+		return "last snapshot: no attempts yet"
+	}
+	age := time.Since(at).Truncate(time.Second)
+	if err != nil {
+		return fmt.Sprintf("last snapshot: %s ago (FAILED: %v)", age, err)
+	}
+	return fmt.Sprintf("last snapshot: %s ago (ok)", age)
 }
 
 // waitLoaded blocks until mpv has a duration for the current entry, i.e. the
@@ -1025,14 +1136,9 @@ func (d *daemon) autosaveLoop() {
 	defer t.Stop()
 	for range t.C {
 		d.mu.Lock()
-		if d.ipc != nil {
-			select {
-			case <-d.ipc.closed:
-			default:
-				d.snapshot()
-			}
-		}
+		c := d.ipc
 		d.mu.Unlock()
+		d.snapshotWith(c)
 	}
 }
 
