@@ -137,7 +137,7 @@ func readPlaylist(ctx context.Context, v mpvView) ([]playlistEntry, error) {
 	return pl, err
 }
 
-func (d *daemon) pos(c *ipcClient) (int, error) {
+func (d *daemon) pos(c mpvView) (int, error) {
 	ctx, cancel := ctxTimeout(3 * time.Second)
 	defer cancel()
 	return c.PropInt(ctx, "playlist-pos")
@@ -447,6 +447,53 @@ func (d *daemon) status() (string, error) {
 	return fmt.Sprintf("mpv running (pid %d), socket ok\n%s", pid, d.snapshotStatus()), nil
 }
 
+type nowState struct {
+	Pos, Count     int
+	PosOK, CountOK bool
+	Title          string
+	TitleOK        bool
+	Cur, Dur       float64
+	CurOK, DurOK   bool
+	Paused         bool
+	PausedOK       bool
+}
+
+func formatNow(s nowState) (string, error) {
+	if !s.PosOK {
+		return "", errors.New("mpv state unavailable: playlist-pos read failed")
+	}
+	if s.Pos < 0 {
+		if s.CountOK {
+			return fmt.Sprintf("IDLE  no track loaded (queue: %d)", s.Count), nil
+		}
+		return "IDLE  no track loaded", nil
+	}
+
+	state := "UNKNOWN"
+	if s.PausedOK {
+		state = "PLAYING"
+		if s.Paused {
+			state = "PAUSED"
+		}
+	}
+	count := "?"
+	if s.CountOK {
+		count = strconv.Itoa(s.Count)
+	}
+	cur, dur := "--:--", "--:--"
+	if s.CurOK {
+		cur = mmss(s.Cur)
+	}
+	if s.DurOK {
+		dur = mmss(s.Dur)
+	}
+	title := "(unknown)"
+	if s.TitleOK {
+		title = s.Title
+	}
+	return fmt.Sprintf("%s  [%d/%s]  %s/%s  %s", state, s.Pos+1, count, cur, dur, title), nil
+}
+
 func (d *daemon) now() (string, error) {
 	c, err := d.client()
 	if err != nil {
@@ -454,35 +501,34 @@ func (d *daemon) now() (string, error) {
 	}
 	ctx, cancel := ctxTimeout(5 * time.Second)
 	defer cancel()
-	// fetch pos once and reuse it on the fallback path: an extra round trip
-	// here is directly visible in `dj now` latency.
-	pos, posErr := c.PropInt(ctx, "playlist-pos")
-	title, err := c.PropString(ctx, "media-title")
-	if err != nil || title == "" || title == "unknown" || strings.HasPrefix(title, "watch?v=") {
-		pl, _ := d.playlist(c)
-		if posErr == nil && pos >= 0 && pos < len(pl) {
-			if t := d.titleOf(pl[pos]); t != "" {
-				title = t
-			} else {
-				title = "(unknown) " + pl[pos].Filename
-			}
+
+	var s nowState
+	s.Pos, err = c.PropInt(ctx, "playlist-pos")
+	s.PosOK = err == nil
+	if !s.PosOK {
+		return formatNow(s)
+	}
+	s.Count, err = c.PropInt(ctx, "playlist-count")
+	s.CountOK = err == nil
+	if s.Pos < 0 {
+		return formatNow(s)
+	}
+
+	s.Title, err = c.PropString(ctx, "media-title")
+	s.TitleOK = err == nil && s.Title != "" && s.Title != "unknown" && !strings.HasPrefix(s.Title, "watch?v=")
+	if !s.TitleOK {
+		if pl, err := d.playlist(c); err == nil && s.Pos < len(pl) {
+			s.Title = d.titleOf(pl[s.Pos])
+			s.TitleOK = s.Title != ""
 		}
 	}
-	if title == "" {
-		title = "(unknown)"
-	}
-	count, _ := c.PropInt(ctx, "playlist-count")
-	cur, err := c.PropFloat(ctx, "time-pos")
-	if err != nil {
-		cur = 0
-	}
-	dur, _ := c.PropFloat(ctx, "duration")
-	paused, _ := c.PropBool(ctx, "pause")
-	state := "PLAYING"
-	if paused {
-		state = "PAUSED"
-	}
-	return fmt.Sprintf("%s  [%d/%d]  %s/%s  %s", state, pos+1, count, mmss(cur), mmss(dur), title), nil
+	s.Cur, err = c.PropFloat(ctx, "time-pos")
+	s.CurOK = err == nil
+	s.Dur, err = c.PropFloat(ctx, "duration")
+	s.DurOK = err == nil
+	s.Paused, err = c.PropBool(ctx, "pause")
+	s.PausedOK = err == nil
+	return formatNow(s)
 }
 
 func (d *daemon) list() (string, error) {
@@ -494,11 +540,18 @@ func (d *daemon) list() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	pos, _ := d.pos(c)
+	return d.listEntries(c, pl), nil
+}
+
+func (d *daemon) listEntries(c mpvView, pl []playlistEntry) string {
+	pos, posErr := d.pos(c)
 	var b strings.Builder
+	if posErr == nil && pos == -1 {
+		b.WriteString("(idle)\n")
+	}
 	for i, e := range pl {
 		prefix := " "
-		if i == pos {
+		if posErr == nil && pos >= 0 && i == pos {
 			prefix = "▶"
 		}
 		title := d.titleOf(e)
@@ -508,7 +561,10 @@ func (d *daemon) list() (string, error) {
 		b.WriteString(truncRunes(prefix+" "+fmt.Sprintf("%d. ", i+1)+title, 90))
 		b.WriteString("\n")
 	}
-	return strings.TrimRight(b.String(), "\n"), nil
+	if posErr != nil {
+		b.WriteString("(current position unknown)")
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 // search is the in-mutex fallback for the "search" verb; Run() serves it
