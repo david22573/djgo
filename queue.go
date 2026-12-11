@@ -6,7 +6,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -120,25 +122,88 @@ func loadSnapshot(path string) (Snapshot, error) {
 // writeM3U renders tracks as a playlist mpv can load with `loadlist`.
 func writeM3U(path string, tracks []Track) error {
 	return writeAtomic(path, ".m3u-*.tmp", func(f *os.File) error {
-		if _, err := f.WriteString("#EXTM3U\n"); err != nil {
-			return err
-		}
-		for _, t := range tracks {
-			// mpv inherits #EXTINF as the entry title, including placeholders.
-			if t.Title != "" && t.Title != "unknown" {
-				if _, err := f.WriteString("#EXTINF:-1," + t.Title + "\n"); err != nil {
-					return err
-				}
-			}
-			if _, err := f.WriteString(t.URL + "\n"); err != nil {
-				return err
-			}
-		}
-		return nil
+		return renderM3U(f, tracks, false)
 	})
 }
 
-func writeAtomic(path, pattern string, write func(*os.File) error) (err error) {
+func renderM3U(f *os.File, tracks []Track, singleLine bool) error {
+	if _, err := f.WriteString("#EXTM3U\n"); err != nil {
+		return err
+	}
+	for _, t := range tracks {
+		if t.Title != "" && t.Title != "unknown" {
+			title := t.Title
+			if singleLine {
+				title = strings.NewReplacer("\n", " ", "\r", " ").Replace(title)
+			}
+			if _, err := f.WriteString("#EXTINF:-1," + title + "\n"); err != nil {
+				return err
+			}
+		}
+		if singleLine && strings.ContainsAny(t.URL, "\r\n") {
+			return errors.New("playlist paths must fit on one line")
+		}
+		if _, err := f.WriteString(t.URL + "\n"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeNamedM3U(path string, tracks []Track, overwrite bool) error {
+	err := publishAtomic(path, ".m3u-*.tmp", func(f *os.File) error {
+		return renderM3U(f, tracks, true)
+	}, func(tmp string) error {
+		if !overwrite {
+			// Daemon saves are serialized. Recheck after writing the temp file.
+			_, err := os.Lstat(path)
+			if err == nil {
+				return os.ErrExist
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		return os.Rename(tmp, path)
+	})
+	if err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	err = dir.Sync()
+	if runtime.GOOS == "android" && errors.Is(err, syscall.EINVAL) {
+		return nil
+	}
+	return err
+}
+
+func stageRestoreM3U(dir string, tracks []Track) (string, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(dir, ".restore-*.m3u")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if err := errors.Join(renderM3U(f, tracks, false), f.Close()); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
+func writeAtomic(path, pattern string, write func(*os.File) error) error {
+	return publishAtomic(path, pattern, write, func(tmp string) error {
+		return os.Rename(tmp, path)
+	})
+}
+
+func publishAtomic(path, pattern string, write func(*os.File) error, publish func(string) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -148,24 +213,22 @@ func writeAtomic(path, pattern string, write func(*os.File) error) (err error) {
 	}
 	tmp := f.Name()
 	defer func() {
-		if err != nil {
-			_ = f.Close()
-			_ = os.Remove(tmp)
-		}
+		_ = f.Close()
+		_ = os.Remove(tmp)
 	}()
 	if err := write(f); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
 		return err
 	}
 	if err := f.Chmod(0o644); err != nil {
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	return publish(tmp)
 }
 
 // loadM3U reads back an #EXTINF playlist (written by writeM3U or by mpv's own

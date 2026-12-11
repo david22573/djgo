@@ -64,6 +64,9 @@ func (d *daemon) applyBan(title, id string) (string, error) {
 		return "", persistErr
 	}
 	removed, playingRemoved, purgeErr := d.purgeBannedQueue()
+	if added && removed == 0 {
+		d.rev++
+	}
 	filesErr := d.persistBannedPlaylists()
 	summary := fmt.Sprintf("purged %d from queue", removed)
 	if playingRemoved {
@@ -131,6 +134,9 @@ func (d *daemon) purgeBannedQueue() (removed int, playingRemoved bool, err error
 			err = fmt.Errorf("remove track #%d: %s", i+1, errstr)
 			break
 		}
+		if removed == 0 {
+			d.rev++
+		}
 		removed++
 		if i == pos {
 			playingRemoved = true
@@ -140,7 +146,7 @@ func (d *daemon) purgeBannedQueue() (removed int, playingRemoved bool, err error
 		}
 	}
 	if removed > 0 && !playingRemoved && pos >= 0 && pos < len(pl) {
-		want := jumpTarget{Idx: newPos, File: pl[pos].Filename}
+		want := jumpTarget{Idx: newPos, File: pl[pos].Filename, ID: pl[pos].ID}
 		ctx, cancel := ctxTimeout(10 * time.Second)
 		_, errstr, jumpErr := c.Call(ctx, "set_property", "playlist-pos", want.Idx)
 		cancel()
@@ -155,7 +161,7 @@ func (d *daemon) purgeBannedQueue() (removed int, playingRemoved bool, err error
 		}
 	}
 	if err == nil && removed > 0 && removed < len(pl) {
-		go d.snapshotWith(c)
+		d.snapshotLater()
 	}
 	return removed, playingRemoved, err
 }
@@ -236,6 +242,7 @@ func (d *daemon) unban(spec string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("no ban #%d", n)
 	}
+	d.rev++
 	if err != nil {
 		return "", fmt.Errorf("unbanned but NOT persisted (%w) — will be lost on restart: %s", err, e.Title)
 	}

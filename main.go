@@ -10,29 +10,31 @@ import (
 
 const helpText = `usage: dj <cmd>
   now | list | add <url|words> | rm <n> | pos <n>
-  skip | pause | play | vol [0-100|+10|-10] | search <words>
+  skip | prev | pause | play | vol [0-100|+10|-10] | search <words>
   ban <n|words> | unban <n> | bans
-  save [file.m3u] | start [m3u] | stop | status
-  restore | bot | daemon`
+  save [file.m3u] [--overwrite] | start [m3u] | stop | status
+  restore [file.m3u] | bot | daemon
+  state | shuffle | append <path-or-url> [title] | localize <entry_id> <abs-path>`
 
 // verb aliases: CLI name -> daemon verb
 var aliases = map[string]string{
-	"now": "now", "list": "list", "ls": "list",
-	"add": "add", "rm": "rm", "del": "rm",
+	"now": "now", "list": "list", "ls": "list", "state": "state",
+	"add": "add", "append": "append", "rm": "rm", "del": "rm",
 	"pos": "pos", "go": "pos",
-	"skip": "skip", "next": "skip",
+	"skip": "skip", "next": "skip", "prev": "prev",
 	"pause": "pause", "play": "play", "resume": "play",
 	"save": "save", "start": "start", "stop": "stop", "kill": "stop",
 	"status": "status", "restore": "restore",
 	"vol": "vol", "volume": "vol", "search": "search", "find": "search",
 	"ban": "ban", "unban": "unban", "bans": "bans",
+	"shuffle": "shuffle", "localize": "localize",
 }
 
 // per-verb deadlines: search resolution and mpv launch need more than a query
 var slowVerbs = map[string]time.Duration{
 	"add": 180 * time.Second, "start": 60 * time.Second, "restore": 90 * time.Second,
 	"stop": 30 * time.Second, "save": 30 * time.Second, "search": 60 * time.Second,
-	"ban": 90 * time.Second,
+	"ban": 90 * time.Second, "append": 45 * time.Second, "localize": 45 * time.Second,
 }
 
 func die(msg string) {

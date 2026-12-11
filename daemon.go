@@ -17,14 +17,18 @@ import (
 )
 
 type playlistEntry struct {
+	ID       int    `json:"id"`
 	Filename string `json:"filename"`
 	Title    string `json:"title"`
+	Current  bool   `json:"current"`
+	Playing  bool   `json:"playing"`
 }
 
 type daemon struct {
 	sock   string
 	ctl    string
 	mu     sync.Mutex // one command at a time => single writer to mpv
+	rev    uint64     // guarded by mu
 	ipc    *ipcClient
 	titles *titleCache
 	bans   *banList
@@ -37,6 +41,7 @@ type daemon struct {
 	instPid int
 
 	restoreSeq uint64 // guarded by mu and lifeMu on writes, either on reads
+	snapQueued bool   // guarded by mu
 
 	snapMu      sync.Mutex
 	snapFlight  bool
@@ -133,14 +138,19 @@ func readPlaylist(ctx context.Context, v mpvView) ([]playlistEntry, error) {
 		return nil, err
 	}
 	var pl []playlistEntry
-	err = json.Unmarshal(raw, &pl)
-	return pl, err
+	if err := json.Unmarshal(raw, &pl); err != nil {
+		return nil, err
+	}
+	if pl == nil {
+		return nil, errors.New("playlist unavailable")
+	}
+	return pl, nil
 }
 
 func (d *daemon) pos(c mpvView) (int, error) {
 	ctx, cancel := ctxTimeout(3 * time.Second)
 	defer cancel()
-	return c.PropInt(ctx, "playlist-pos")
+	return jumpPosition(ctx, c)
 }
 
 func (d *daemon) paused(c *ipcClient) (bool, error) {
@@ -221,6 +231,17 @@ func truncRunes(s string, n int) string {
 // here. Everything else falls through to dispatch under d.mu.
 func (d *daemon) resolveOutsideMu(req ctlRequest) (ctlRequest, *ctlReply) {
 	switch req.Cmd {
+	case "append":
+		args, _ := verbArgs(req.Cmd, req.Args)
+		if len(args) >= 1 && len(args) <= 2 && isHTTPURL(args[0]) && d.bans != nil && d.bans.hasBans() {
+			title := ""
+			if len(args) == 2 {
+				title = strings.TrimSpace(args[1])
+			}
+			if title == "" || title == "unknown" {
+				d.resolveURLTitle(args[0])
+			}
+		}
 	case "add", "ban":
 		if len(req.Args) == 0 {
 			return req, nil
@@ -350,13 +371,10 @@ func (d *daemon) handle(req ctlRequest) (ctlReply, func(ctlReply) ctlReply) {
 		rep, after := d.stopBegin(req.ID)
 		return rep, after
 	case "pos":
-		if len(req.Args) == 0 {
-			return ctlReply{ID: req.ID, Err: "usage: dj pos <n>"}, nil
-		}
-		rep, after := d.jumpBegin(req.ID, req.Args[0])
-		return rep, after
+		args, asJSON := verbArgs(req.Cmd, req.Args)
+		return d.jumpBegin(req.ID, args, asJSON)
 	case "restore":
-		return d.restoreBegin(req.ID)
+		return d.restoreBegin(req.ID, req.Args...)
 	}
 	out, err := d.dispatch(req.Cmd, req.Args)
 	rep := ctlReply{ID: req.ID, Out: out}
@@ -367,11 +385,14 @@ func (d *daemon) handle(req ctlRequest) (ctlReply, func(ctlReply) ctlReply) {
 }
 
 func (d *daemon) dispatch(cmd string, args []string) (string, error) {
+	args, asJSON := verbArgs(cmd, args)
 	switch cmd {
 	case "ping":
 		return "pong", nil
 	case "status":
 		return d.status()
+	case "state":
+		return d.state()
 	case "now":
 		return d.now()
 	case "list":
@@ -381,33 +402,40 @@ func (d *daemon) dispatch(cmd string, args []string) (string, error) {
 			return "", errors.New("usage: dj add <url|search words...>")
 		}
 		return d.add(strings.Join(args, " "))
+	case "append":
+		return d.appendEntry(args, asJSON)
 	case "search":
 		// Run() serves search outside d.mu; this keeps the verb contract in one place.
 		return d.search(args)
 	case "vol":
 		return d.volume(args)
 	case "rm":
-		if len(args) == 0 {
-			return "", errors.New("usage: dj rm <n>   (n = number from dj list)")
-		}
-		return d.remove(args[0])
+		return d.remove(args, asJSON)
 	case "pos":
-		if len(args) == 0 {
-			return "", errors.New("usage: dj pos <n>")
-		}
-		return d.jump(args[0])
+		return d.jumpArgs(args, asJSON)
 	case "skip":
-		return d.skip()
+		return d.skip(asJSON)
+	case "prev":
+		return d.prev(asJSON)
+	case "shuffle":
+		return d.shuffle(asJSON)
+	case "localize":
+		return d.localize(args, asJSON)
 	case "pause":
 		return d.setPause(true)
 	case "play":
 		return d.setPause(false)
 	case "save":
-		path := ""
-		if len(args) > 0 {
-			path = args[0]
+		switch {
+		case len(args) == 0:
+			return d.save("", false, asJSON)
+		case len(args) == 1 && args[0] != "--overwrite":
+			return d.save(args[0], false, asJSON)
+		case len(args) == 2 && args[1] == "--overwrite":
+			return d.save(args[0], true, asJSON)
+		default:
+			return "", errors.New("usage: dj save [path] [--overwrite]")
 		}
-		return d.save(path)
 	case "start":
 		pl := ""
 		if len(args) > 0 {
@@ -616,6 +644,7 @@ func (d *daemon) volume(args []string) (string, error) {
 	} else if errstr != "" && errstr != "success" {
 		return "", errors.New(errstr)
 	}
+	d.rev++
 	return fmt.Sprintf("volume: %d", int(math.Round(next))), nil
 }
 
@@ -657,6 +686,7 @@ func (d *daemon) add(query string) (string, error) {
 	if errstr != "" && errstr != "success" {
 		return "", fmt.Errorf("append failed: %s", errstr)
 	}
+	d.rev++
 	d.snapshot()
 	if title != "" {
 		return "queued: " + title, nil
@@ -664,39 +694,50 @@ func (d *daemon) add(query string) (string, error) {
 	return "queued: " + url, nil
 }
 
-func (d *daemon) remove(ns string) (string, error) {
-	c, err := d.client()
+func (d *daemon) remove(args []string, asJSON bool) (string, error) {
+	target, err := parseEntryTarget(args, "usage: dj rm <n>   (n = number from dj list)")
 	if err != nil {
 		return "", err
 	}
-	var n int
-	if _, err := fmt.Sscanf(strings.TrimSpace(ns), "%d", &n); err != nil || n < 1 {
-		return "", errors.New("usage: dj rm <n>   (n = number from dj list)")
+	c, err := d.client()
+	if err != nil {
+		return "", err
 	}
 	pl, err := d.playlist(c)
 	if err != nil {
 		return "", err
 	}
-	if n > len(pl) {
-		return "", fmt.Errorf("no track #%d", n)
+	idx, err := target.index(pl)
+	if err != nil {
+		return "", err
 	}
-	title := pl[n-1].Title
+	e := pl[idx]
+	title := e.Title
 	if title == "" {
-		title = pl[n-1].Filename
+		title = e.Filename
 	}
 	ctx, cancel := ctxTimeout(10 * time.Second)
 	defer cancel()
-	if _, errstr, err := c.Call(ctx, "playlist-remove", n-1); err != nil {
+	pos, err := jumpPosition(ctx, c)
+	if err != nil {
+		return "", err
+	}
+	if idx == pos || e.Current || e.Playing {
+		return "", errors.New("cannot remove the currently playing track")
+	}
+	if _, errstr, err := c.Call(ctx, "playlist-remove", idx); err != nil {
 		return "", err
 	} else if errstr != "" && errstr != "success" {
 		return "", errors.New(errstr)
 	}
+	d.rev++
 	d.snapshot()
-	return fmt.Sprintf("removed #%d: %s", n, title), nil
+	return (verbReply{Rev: d.rev, Out: fmt.Sprintf("removed #%d: %s", idx+1, title), EntryID: entryID(e)}).output(asJSON)
 }
 
 type jumpTarget struct {
 	Idx   int
+	ID    int
 	File  string
 	Title string
 }
@@ -743,7 +784,8 @@ func verifyJump(v mpvView, want jumpTarget, budget time.Duration) (int, error) {
 				if err != nil {
 					return actual, fmt.Errorf("read playlist: %w", err)
 				}
-				if cur < 0 || cur >= len(pl) || pl[cur].Filename != want.File {
+				if cur < 0 || cur >= len(pl) || pl[cur].Filename != want.File ||
+					(want.ID != 0 && pl[cur].ID != want.ID) {
 					return actual, errJumpTargetMoved
 				}
 				return actual, nil
@@ -757,10 +799,10 @@ func verifyJump(v mpvView, want jumpTarget, budget time.Duration) (int, error) {
 	return actual, errJumpTimeout
 }
 
-func (d *daemon) jumpBegin(id int, ns string) (ctlReply, func(ctlReply) ctlReply) {
-	var n int
-	if _, err := fmt.Sscanf(strings.TrimSpace(ns), "%d", &n); err != nil || n < 1 {
-		return ctlReply{ID: id, Err: "usage: dj pos <n>"}, nil
+func (d *daemon) jumpBegin(id int, args []string, asJSON bool) (ctlReply, func(ctlReply) ctlReply) {
+	target, err := parseEntryTarget(args, "usage: dj pos <n>")
+	if err != nil {
+		return ctlReply{ID: id, Err: err.Error()}, nil
 	}
 	c, err := d.client()
 	if err != nil {
@@ -770,13 +812,16 @@ func (d *daemon) jumpBegin(id int, ns string) (ctlReply, func(ctlReply) ctlReply
 	if perr != nil {
 		return ctlReply{ID: id, Err: perr.Error()}, nil
 	}
-	if n > len(pl) {
-		return ctlReply{ID: id, Err: fmt.Sprintf("no track #%d", n)}, nil
+	idx, err := target.index(pl)
+	if err != nil {
+		return ctlReply{ID: id, Err: err.Error()}, nil
 	}
-	entry := pl[n-1]
-	want := jumpTarget{Idx: n - 1, File: entry.Filename, Title: d.titleOf(entry)}
-	if want.Title == "" {
-		want.Title = want.File
+	n, entry := idx+1, pl[idx]
+	want := jumpTarget{Idx: idx, File: entry.Filename, ID: entry.ID, Title: d.entryLabel(entry)}
+	moved := false
+	if asJSON {
+		before, err := d.pos(c)
+		moved = err == nil && before != idx
 	}
 	ctx, cancel := ctxTimeout(10 * time.Second)
 	_, errstr, cerr := c.Call(ctx, "set_property", "playlist-pos", want.Idx)
@@ -787,12 +832,20 @@ func (d *daemon) jumpBegin(id int, ns string) (ctlReply, func(ctlReply) ctlReply
 	if errstr != "" && errstr != "success" {
 		return ctlReply{ID: id, Err: errstr}, nil
 	}
+	// Account for the accepted write before another request can observe it.
+	d.rev++
+	rev := d.rev
+	d.snapshotLater()
 	return ctlReply{ID: id}, func(rep ctlReply) ctlReply {
 		// The captured connection stays bound to the original mpv instance.
 		actual, err := verifyJump(c, want, 600*time.Millisecond)
-		d.snapshotWith(c)
 		if err == nil {
-			rep.Out = fmt.Sprintf("jumped to #%d: %s", n, want.Title)
+			out, err := (verbReply{Rev: rev, EntryID: entryID(entry), Pos: &actual, Title: want.Title, Moved: &moved,
+				Out: fmt.Sprintf("jumped to #%d: %s", n, want.Title)}).output(asJSON)
+			if err != nil {
+				rep.Err = err.Error()
+			}
+			rep.Out = out
 		} else if actual < 0 {
 			rep.Err = fmt.Sprintf("jumped: position unavailable, expected #%d (%v)", n, err)
 		} else {
@@ -802,8 +855,12 @@ func (d *daemon) jumpBegin(id int, ns string) (ctlReply, func(ctlReply) ctlReply
 	}
 }
 
-func (d *daemon) jump(ns string) (string, error) {
-	rep, after := d.jumpBegin(0, ns)
+func (d *daemon) jumpArgs(args []string, asJSON bool) (string, error) {
+	rep, after := d.jumpBegin(0, args, asJSON)
+	return finishJump(rep, after)
+}
+
+func finishJump(rep ctlReply, after func(ctlReply) ctlReply) (string, error) {
 	if after != nil {
 		rep = after(rep)
 	}
@@ -813,25 +870,42 @@ func (d *daemon) jump(ns string) (string, error) {
 	return rep.Out, nil
 }
 
-func (d *daemon) skip() (string, error) {
+func (d *daemon) jump(ns string) (string, error) {
+	d.mu.Lock()
+	rep, after := d.jumpBegin(0, []string{ns}, false)
+	d.mu.Unlock()
+	return finishJump(rep, after)
+}
+
+func (d *daemon) skip(asJSON bool) (string, error) {
 	c, err := d.client()
 	if err != nil {
 		return "", err
 	}
 	bctx, bcancel := ctxTimeout(5 * time.Second)
-	before, berr := c.PropInt(bctx, "playlist-pos")
-	count, cerr := c.PropInt(bctx, "playlist-count")
+	before, berr := jumpPosition(bctx, c)
+	count, cerr := readProperty[int](bctx, c, "playlist-count")
 	befTitle, _ := c.PropString(bctx, "media-title")
 	bcancel()
 	atEnd := berr == nil && cerr == nil && before >= 0 && before == count-1
+	pos := before
+	if berr != nil {
+		pos = -1
+	}
+	moved := false
+	reply := verbReply{Rev: d.rev, Pos: &pos, Moved: &moved}
+	end := func() (string, error) {
+		d.snapshotLater()
+		reply.AtEnd, reply.Out = true, "skipped → (end of queue)"
+		return reply.output(asJSON)
+	}
 
 	ctx, cancel := ctxTimeout(10 * time.Second)
 	_, errstr, err := c.Call(ctx, "playlist-next", "weak")
 	cancel()
 	if err != nil || (errstr != "" && errstr != "success") {
 		if atEnd { // mpv has nowhere to go: that is the end of the queue, not a failure
-			go d.snapshotWith(c)
-			return "skipped → (end of queue)", nil
+			return end()
 		}
 		if err != nil {
 			return "", err
@@ -842,21 +916,26 @@ func (d *daemon) skip() (string, error) {
 	// poll instead of a blind sleep: mpv switches entries in tens of ms, so
 	// this returns as soon as the position moves and never waits longer than
 	// ~400ms when it does not.
-	moved := false
 	deadline := time.Now().Add(400 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		pctx, pcancel := ctxTimeout(time.Second)
-		p, perr := c.PropInt(pctx, "playlist-pos")
+		p, perr := jumpPosition(pctx, c)
 		pcancel()
-		if perr == nil && p >= 0 && p != before {
+		if perr == nil {
+			pos = p
+		}
+		if berr == nil && perr == nil && p >= 0 && p != before {
 			moved = true
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	if moved || berr == nil && pos != before {
+		d.rev++
+		reply.Rev = d.rev
+	}
 	if !moved && atEnd {
-		go d.snapshotWith(c)
-		return "skipped → (end of queue)", nil
+		return end()
 	}
 
 	// the new entry needs a moment to demux before it has a title; poll until
@@ -874,22 +953,26 @@ func (d *daemon) skip() (string, error) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if title == "" {
+	if title == "" || asJSON {
 		if pl, perr := d.playlist(c); perr == nil {
-			if p, perr := d.pos(c); perr == nil && p >= 0 && p < len(pl) {
-				title = d.titleOf(pl[p])
+			if p, err := d.pos(c); err == nil && p >= 0 && p < len(pl) {
+				reply.EntryID = entryID(pl[p])
 				if title == "" {
-					title = pl[p].Filename
+					title = d.entryLabel(pl[p])
 				}
 			}
 		}
 	}
 	// persistence is not worth making the reply wait
-	go d.snapshotWith(c)
+	d.snapshotLater()
 	if title == "" {
 		title = "(unknown)"
 	}
-	return "skipped → " + title, nil
+	reply.Title, reply.Out = title, "skipped → "+title
+	if asJSON && !moved {
+		reply.Out = "next track did not apply"
+	}
+	return reply.output(asJSON)
 }
 
 func (d *daemon) setPause(p bool) (string, error) {
@@ -904,6 +987,7 @@ func (d *daemon) setPause(p bool) (string, error) {
 	} else if errstr != "" && errstr != "success" {
 		return "", errors.New(errstr)
 	}
+	d.rev++
 	d.snapshot()
 	if p {
 		return "paused", nil
@@ -911,7 +995,18 @@ func (d *daemon) setPause(p bool) (string, error) {
 	return "playing", nil
 }
 
-func (d *daemon) save(path string) (string, error) {
+func (d *daemon) save(path string, overwrite, asJSON bool) (string, error) {
+	explicit := path != ""
+	exists := fmt.Errorf("playlist exists: %s", filepath.Base(path))
+	if explicit && !overwrite {
+		_, err := os.Lstat(path)
+		if err == nil {
+			return "", exists
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
 	c, err := d.client()
 	if err != nil {
 		return "", err
@@ -927,10 +1022,20 @@ func (d *daemon) save(path string) (string, error) {
 	for _, e := range pl {
 		tracks = append(tracks, Track{URL: e.Filename, Title: d.titleOf(e)})
 	}
-	if err := writeM3U(path, tracks); err != nil {
+	if explicit {
+		err = writeNamedM3U(path, tracks, overwrite)
+		if !overwrite && errors.Is(err, os.ErrExist) {
+			return "", exists
+		}
+	} else {
+		err = writeM3U(path, tracks)
+	}
+	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("saved: %s (%d tracks)", path, len(tracks)), nil
+	n := len(tracks)
+	return (verbReply{Rev: d.rev, Out: fmt.Sprintf("saved: %s (%d tracks)", path, n),
+		File: filepath.Base(path), Path: path, Count: &n}).output(asJSON)
 }
 
 func (d *daemon) start(playlist string) (string, error) {
@@ -951,6 +1056,7 @@ func (d *daemon) start(playlist string) (string, error) {
 	if err := d.connectMPV(); err != nil {
 		return "", err
 	}
+	d.rev++
 	d.persistSnapshot(d.ipc, playlist == "", "")
 	if d.ipc != nil {
 		go d.prefetchTitles(d.ipc)
@@ -970,6 +1076,7 @@ func (d *daemon) stopBegin(id int) (ctlReply, func(ctlReply) ctlReply) {
 	ctx, cancel := ctxTimeout(3 * time.Second)
 	_, _, _ = c.Call(ctx, "quit")
 	cancel()
+	d.rev++
 	d.bumpGen(0)
 	d.disconnectMPV()
 	gen, sock := d.gen, d.sock
@@ -1040,6 +1147,7 @@ type restorePlan struct {
 	paused   bool
 	fallback string
 	warning  string
+	tracks   []Track // full verification for a named playlist
 }
 
 type restoreMPV interface {
@@ -1047,13 +1155,44 @@ type restoreMPV interface {
 	Call(context.Context, ...any) (json.RawMessage, string, error)
 }
 
-func (d *daemon) restoreBegin(id int) (ctlReply, func(ctlReply) ctlReply) {
+func (d *daemon) restoreBegin(id int, args ...string) (ctlReply, func(ctlReply) ctlReply) {
+	args, asJSON := verbArgs("restore", args)
 	fail := func(err error) (ctlReply, func(ctlReply) ctlReply) {
 		return ctlReply{ID: id, Err: err.Error()}, nil
 	}
-	snap, err := loadSnapshot(stateFile())
 	plan := restorePlan{}
-	if err != nil || len(snap.Tracks) == 0 {
+	var snap Snapshot
+	var err error
+	var source string
+	switch len(args) {
+	case 0:
+		snap, err = loadSnapshot(stateFile())
+	case 1:
+		if !strings.EqualFold(filepath.Ext(args[0]), ".m3u") {
+			return fail(errors.New("restore path must be an .m3u file"))
+		}
+		source, err = filepath.Abs(args[0])
+		if err != nil {
+			return fail(err)
+		}
+		info, err := os.Stat(source)
+		if err != nil {
+			return fail(err)
+		}
+		if !info.Mode().IsRegular() {
+			return fail(errors.New("restore path must be a regular .m3u file"))
+		}
+		snap.Tracks, err = loadM3U(source)
+		if err != nil {
+			return fail(err)
+		}
+		if len(snap.Tracks) == 0 {
+			return fail(errors.New("playlist has no tracks; queue untouched"))
+		}
+	default:
+		return fail(errors.New("usage: dj restore [path]"))
+	}
+	if source == "" && (err != nil || len(snap.Tracks) == 0) {
 		// stop writes an M3U that can recover a missing or empty snapshot.
 		auto := filepath.Join(playlistDir(), ".autosave.m3u")
 		tracks, aerr := loadM3U(auto)
@@ -1094,12 +1233,16 @@ func (d *daemon) restoreBegin(id int) (ctlReply, func(ctlReply) ctlReply) {
 	if err != nil {
 		return fail(err)
 	}
-	// mpv resolves relative M3U entries against the playlist directory.
-	// Write explicit paths so the target filename matches what mpv reports.
+	base := filepath.Dir(path)
+	if source != "" {
+		base = filepath.Dir(source)
+		plan.tracks = keep
+	}
+	// Resolve relative entries against the original M3U before staging it.
 	for i := range keep {
 		name := keep[i].URL
 		if name != "" && !filepath.IsAbs(name) && !strings.Contains(name, "://") {
-			keep[i].URL = filepath.Join(filepath.Dir(path), name)
+			keep[i].URL = filepath.Join(base, name)
 		}
 	}
 	plan.count = len(keep)
@@ -1119,7 +1262,12 @@ func (d *daemon) restoreBegin(id int) (ctlReply, func(ctlReply) ctlReply) {
 	}
 	d.lifeMu.Lock()
 	defer d.lifeMu.Unlock()
-	if err := writeM3U(path, keep); err != nil {
+	if source != "" {
+		path, err = stageRestoreM3U(filepath.Dir(path), keep)
+	} else {
+		err = writeM3U(path, keep)
+	}
+	if err != nil {
 		return fail(err)
 	}
 	d.restoreSeq++
@@ -1129,10 +1277,16 @@ func (d *daemon) restoreBegin(id int) (ctlReply, func(ctlReply) ctlReply) {
 		err = restoreCall(ctx, c, "loadlist", path, "replace")
 		cancel()
 		if err != nil {
+			if source != "" {
+				_ = os.Remove(path)
+			}
 			return fail(fmt.Errorf("load restore playlist: %w", err))
 		}
 	}
 	return ctlReply{ID: id}, func(rep ctlReply) ctlReply {
+		if source != "" {
+			defer os.Remove(path)
+		}
 		client := c
 		if client == nil {
 			var err error
@@ -1145,9 +1299,16 @@ func (d *daemon) restoreBegin(id int) (ctlReply, func(ctlReply) ctlReply) {
 		rep = d.finishRestore(rep, client, plan)
 		if rep.Err == "" {
 			err := d.restoreAction(plan, func() error {
+				d.rev++
 				go d.prefetchTitles(client)
-				go d.snapshotWith(client)
-				return nil
+				d.snapshotLater()
+				reply := verbReply{Rev: d.rev, Out: rep.Out}
+				if source != "" {
+					reply.File, reply.Path, reply.Count = filepath.Base(source), source, &plan.count
+				}
+				var err error
+				rep.Out, err = reply.output(asJSON)
+				return err
 			})
 			if err != nil {
 				rep.Out, rep.Err = "", err.Error()
@@ -1228,8 +1389,20 @@ func (d *daemon) finishRestore(rep ctlReply, c restoreMPV, plan restorePlan) ctl
 		if err := d.restoreAction(plan, nil); err != nil {
 			return false, err
 		}
-		count, err := c.PropInt(ctx, "playlist-count")
-		return count == plan.count, err
+		if plan.tracks == nil {
+			count, err := c.PropInt(ctx, "playlist-count")
+			return count == plan.count, err
+		}
+		pl, err := readPlaylist(ctx, c)
+		if err != nil || len(pl) != len(plan.tracks) {
+			return false, err
+		}
+		for i, track := range plan.tracks {
+			if pl[i].Filename != track.URL {
+				return false, nil
+			}
+		}
+		return true, nil
 	})
 	if err != nil {
 		if isRestoreInterrupted(err) {
@@ -1330,6 +1503,21 @@ func (d *daemon) snapshot() {
 	d.snapshotWith(d.ipc)
 }
 
+// With mu held, schedule a snapshot. The snapshot takes the same lock so it
+// never sees an intermediate playlist during a multi-command mutation.
+func (d *daemon) snapshotLater() {
+	if d.snapQueued {
+		return
+	}
+	d.snapQueued = true
+	go func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.snapQueued = false
+		d.snapshot()
+	}()
+}
+
 // snapshotWith persists the queue for a known client without taking d.mu.
 func (d *daemon) snapshotWith(c *ipcClient) {
 	if c == nil {
@@ -1344,6 +1532,7 @@ func (d *daemon) snapshotWith(c *ipcClient) {
 }
 
 func (d *daemon) persistSnapshot(c *ipcClient, allowEmpty bool, autosavePath string) error {
+	path, logPath := stateFile(), daemonLogPath()
 	// An ordinary snapshot can wait for the next tick if a read is in flight.
 	// An explicit empty start or a final save before quit must get its own read.
 	regular := !allowEmpty
@@ -1373,12 +1562,12 @@ func (d *daemon) persistSnapshot(c *ipcClient, allowEmpty bool, autosavePath str
 		}
 	}
 	if err == nil {
-		err = d.commitSnapshot(c, r, autosavePath)
+		err = d.commitSnapshot(c, r, path, autosavePath)
 	}
 	d.lastSnapAt, d.lastSnapErr = time.Now(), err
 	d.snapMu.Unlock()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "snapshot (%s): %v\n", daemonLogPath(), err)
+		fmt.Fprintf(os.Stderr, "snapshot (%s): %v\n", logPath, err)
 	}
 	return err
 }
@@ -1388,9 +1577,6 @@ func (d *daemon) readSnapshot(c *ipcClient, allowEmpty bool) (snapRead, error) {
 	pl, err := d.playlist(c)
 	if err != nil {
 		return r, fmt.Errorf("read playlist: %w", err)
-	}
-	if pl == nil {
-		return r, errors.New("playlist unavailable")
 	}
 	r.Pos, err = snapshotProperty[int](c, "playlist-pos", 3*time.Second)
 	r.PosOK = err == nil
@@ -1413,29 +1599,20 @@ func (d *daemon) readSnapshot(c *ipcClient, allowEmpty bool) (snapRead, error) {
 func snapshotProperty[T int | bool | float64](c *ipcClient, name string, timeout time.Duration) (T, error) {
 	ctx, cancel := ctxTimeout(timeout)
 	defer cancel()
-	var zero T
-	raw, err := c.Prop(ctx, name)
+	value, err := readProperty[T](ctx, c, name)
 	if err != nil {
-		return zero, fmt.Errorf("read %s: %w", name, err)
+		return value, fmt.Errorf("read %s: %w", name, err)
 	}
-	var value *T
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return zero, fmt.Errorf("read %s: %w", name, err)
-	}
-	if value == nil {
-		return zero, fmt.Errorf("read %s: property unavailable", name)
-	}
-	return *value, nil
+	return value, nil
 }
 
 // commitSnapshot runs with snapMu held and no IPC calls.
-func (d *daemon) commitSnapshot(c *ipcClient, r snapRead, autosavePath string) error {
+func (d *daemon) commitSnapshot(c *ipcClient, r snapRead, path, autosavePath string) error {
 	select {
 	case <-c.closed:
 		return errConnClosed
 	default:
 	}
-	path := stateFile()
 	if d.lastGood == nil {
 		// A restarted daemon still has a recovery state to protect.
 		if prev, err := loadSnapshot(path); err == nil {
@@ -1613,9 +1790,8 @@ func (d *daemon) autosaveLoop() {
 	defer t.Stop()
 	for range t.C {
 		d.mu.Lock()
-		c := d.ipc
+		d.snapshot()
 		d.mu.Unlock()
-		d.snapshotWith(c)
 	}
 }
 
