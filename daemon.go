@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -218,15 +219,49 @@ func truncRunes(s string, n int) string {
 // here. Everything else falls through to dispatch under d.mu.
 func (d *daemon) resolveOutsideMu(req ctlRequest) (ctlRequest, *ctlReply) {
 	switch req.Cmd {
-	case "add":
-		if len(req.Args) == 0 || strings.HasPrefix(req.Args[0], "http") {
-			return req, nil // raw urls are appended as-is, resolved in the background
+	case "add", "ban":
+		if len(req.Args) == 0 {
+			return req, nil
 		}
-		url, err := d.prepareAdd(strings.Join(req.Args, " "))
+		query := strings.TrimSpace(strings.Join(req.Args, " "))
+		if strings.HasPrefix(query, "http") {
+			// The tab-delimited title in a ban request comes from this hook.
+			if req.Cmd == "ban" {
+				query, _, _ = strings.Cut(query, "\t")
+				query = strings.TrimSpace(query)
+			}
+			title := d.resolveURLTitle(query)
+			if title == "" && (req.Cmd == "ban" || d.bans != nil && d.bans.hasBans()) {
+				return req, &ctlReply{ID: req.ID, Err: unresolvedBanTitle(query).Error()}
+			}
+			if req.Cmd == "ban" {
+				req.Args = []string{query + "\t" + title}
+			} else {
+				req.Args = []string{query}
+			}
+			return req, nil
+		}
+		if req.Cmd == "add" {
+			url, err := d.prepareAdd(query)
+			if err != nil {
+				return req, &ctlReply{ID: req.ID, Err: err.Error()}
+			}
+			req.Args = []string{url}
+			return req, nil
+		}
+		// A queue number needs no search lookup.
+		if _, err := strconv.Atoi(strings.TrimSpace(req.Args[0])); err == nil {
+			return req, nil
+		}
+		id, title, err := ytResolve(query)
 		if err != nil {
-			return req, &ctlReply{ID: req.ID, Err: err.Error()}
+			return req, &ctlReply{ID: req.ID, Err: "no match for: " + query}
 		}
-		req.Args = []string{url}
+		url := "https://www.youtube.com/watch?v=" + id
+		if d.titles != nil {
+			d.titles.set(url, title)
+		}
+		req.Args = []string{url + "\t" + title}
 		return req, nil
 	case "search":
 		if len(req.Args) == 0 {
@@ -237,31 +272,59 @@ func (d *daemon) resolveOutsideMu(req ctlRequest) (ctlRequest, *ctlReply) {
 			return req, &ctlReply{ID: req.ID, Err: err.Error()}
 		}
 		return req, &ctlReply{ID: req.ID, Out: out}
-	case "ban":
-		// "ban 93" is a queue number and needs no lookup; "ban Dior" resolves
-		// like an add so the ban can pin the real video id.
-		if len(req.Args) == 0 {
-			return req, &ctlReply{ID: req.ID, Err: "usage: dj ban <n|words>"}
-		}
-		if _, err := strconv.Atoi(strings.TrimSpace(req.Args[0])); err == nil {
-			return req, nil
-		}
-		query := strings.Join(req.Args, " ")
-		if strings.HasPrefix(query, "http") {
-			// a url needs no search: the caller's own title cache names it
-			return req, nil
-		}
-		id, title, err := ytResolve(query)
-		if err != nil {
-			return req, &ctlReply{ID: req.ID, Err: "no match for: " + query}
-		}
-		if d.titles != nil && title != "" {
-			d.titles.set("https://www.youtube.com/watch?v="+id, title)
-		}
-		req.Args = []string{"https://www.youtube.com/watch?v=" + id + "	" + title}
-		return req, nil
 	}
 	return req, nil
+}
+
+func unresolvedBanTitle(url string) error {
+	return fmt.Errorf("can't verify ban list (title unresolved for %s) — retry or ban by id", url)
+}
+
+func (d *daemon) resolveURLTitle(url string) string {
+	titles := d.titles
+	if titles == nil {
+		return ""
+	}
+	if title := titles.get(url); title != "" && title != "unknown" {
+		return title
+	}
+	ctx, cancel := ctxTimeout(20 * time.Second)
+	defer cancel()
+	select {
+	case titles.sem <- struct{}{}:
+	case <-ctx.Done():
+		return ""
+	}
+	if title := titles.get(url); title != "" && title != "unknown" {
+		<-titles.sem
+		return title
+	}
+	// Wait for the title or the same deadline used by the subprocess.
+	resolved := make(chan string, 1)
+	go func() {
+		defer func() { <-titles.sem }()
+		if titles.resolveFn != nil {
+			resolved <- strings.TrimSpace(titles.lookupTitle(url))
+			return
+		}
+		out, err := exec.CommandContext(ctx, "yt-dlp", "--no-warnings", "--get-title", "--no-playlist", url).Output()
+		if err != nil {
+			resolved <- ""
+			return
+		}
+		line, _, _ := strings.Cut(string(out), "\n")
+		resolved <- strings.TrimSpace(line)
+	}()
+	select {
+	case title := <-resolved:
+		if title == "" || title == "unknown" {
+			return ""
+		}
+		titles.set(url, title)
+		return title
+	case <-ctx.Done():
+		return ""
+	}
 }
 
 // prepareAdd turns a search query into a canonical watch URL and seeds the
@@ -500,28 +563,33 @@ func (d *daemon) volume(args []string) (string, error) {
 }
 
 func (d *daemon) add(query string) (string, error) {
-	c, err := d.client()
-	if err != nil {
-		return "", err
-	}
 	url := query
 	if !strings.HasPrefix(query, "http") {
+		var err error
 		url, err = d.prepareAdd(query)
 		if err != nil {
 			return "", err
 		}
-	} else if d.titles != nil && d.titles.get(url) == "" {
-		go d.titles.resolve(url) // raw url: resolve in the background
 	}
-	// a ban must refuse the add before mpv ever sees the url
-	if d.bans != nil {
-		title := ""
-		if d.titles != nil {
-			title = d.titles.get(url)
+	title := ""
+	if d.titles != nil {
+		title = strings.TrimSpace(d.titles.get(url))
+		if title == "unknown" {
+			title = ""
 		}
+	}
+	// Recheck under d.mu in case a ban landed during the title lookup.
+	if d.bans != nil {
 		if e := d.bans.match(title, url); e != nil {
 			return "", errors.New(bannedBrief(*e))
 		}
+		if title == "" && d.bans.hasBans() {
+			return "", unresolvedBanTitle(url)
+		}
+	}
+	c, err := d.client()
+	if err != nil {
+		return "", err
 	}
 	ctx, cancel := ctxTimeout(30 * time.Second)
 	defer cancel()
@@ -533,12 +601,8 @@ func (d *daemon) add(query string) (string, error) {
 		return "", fmt.Errorf("append failed: %s", errstr)
 	}
 	d.snapshot()
-	// report the real title when the cache knows it (a search add always does);
-	// a bare url that was never resolved falls back to the url itself.
-	if d.titles != nil {
-		if t := d.titles.get(url); t != "" {
-			return "queued: " + t, nil
-		}
+	if title != "" {
+		return "queued: " + title, nil
 	}
 	return "queued: " + url, nil
 }

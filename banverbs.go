@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -26,20 +28,7 @@ func (d *daemon) banEntry(args []string) (string, error) {
 	if title == "" && d.titles != nil {
 		title = d.titles.get(url)
 	}
-	id := videoIDFromURL(url)
-	e, added := d.bans.add(title, id)
-	removed := d.purgeBanned()
-	d.persistBannedPlaylists() // a queued-track purge rewrites files too, but a
-	// ban added while the track is already gone still has stale m3u copies
-	verdict := "already banned"
-	if added {
-		verdict = "banned"
-	}
-	out := fmt.Sprintf("%s: %s (id %s)", verdict, e.Title, e.ID)
-	if removed > 0 {
-		out += fmt.Sprintf("\npurged %d from queue", removed)
-	}
-	return out, nil
+	return d.applyBan(title, videoIDFromURL(url))
 }
 
 // banIndex bans the track at 1-based queue number n and drops it.
@@ -63,32 +52,69 @@ func (d *daemon) banIndex(n int) (string, error) {
 	if title == "" {
 		title = entry.Filename
 	}
-	e, added := d.bans.add(title, videoIDFromURL(entry.Filename))
-	removed := d.purgeBanned()
-	d.persistBannedPlaylists()
+	return d.applyBan(title, videoIDFromURL(entry.Filename))
+}
+
+func (d *daemon) applyBan(title, id string) (string, error) {
+	if d.bans == nil {
+		return "", errors.New("no ban list")
+	}
+	e, added, persistErr := d.bans.add(title, id)
+	if errors.Is(persistErr, errNothingToBan) {
+		return "", persistErr
+	}
+	removed, playingRemoved, purgeErr := d.purgeBannedQueue()
+	filesErr := d.persistBannedPlaylists()
+	summary := fmt.Sprintf("purged %d from queue", removed)
+	if playingRemoved {
+		summary += "\ncurrently playing track was removed"
+	}
+	if purgeErr != nil {
+		purgeErr = fmt.Errorf("purge queue: %w", purgeErr)
+	}
+	label := e.Title
+	if e.ID != "" {
+		label = strings.TrimSpace(fmt.Sprintf("%s (id %s)", label, e.ID))
+	}
+	if persistErr != nil {
+		err := fmt.Errorf("banned but NOT persisted (%w) — will be lost on restart: %s", persistErr, label)
+		return summary, errors.Join(err, purgeErr, filesErr)
+	}
 	verdict := "already banned"
 	if added {
 		verdict = "banned"
 	}
-	return fmt.Sprintf("%s: %s\npurged %d from queue", verdict, e.Title, removed), nil
+	return fmt.Sprintf("%s: %s\n%s", verdict, label, summary), errors.Join(purgeErr, filesErr)
 }
 
-// purgeBanned drops every queue entry whose title or id matches a ban. It skips
-// the currently playing index when mpv is the only entry left, so a purge never
-// leaves mpv with nothing to play while other tracks are wanted.
-func (d *daemon) purgeBanned() int {
+// purgeBanned removes banned queue entries and verifies the remapped position
+// when the playing track survives. mpv advances if that track is removed.
+func (d *daemon) purgeBanned() (int, error) {
+	removed, _, err := d.purgeBannedQueue()
+	return removed, err
+}
+
+func (d *daemon) purgeBannedQueue() (removed int, playingRemoved bool, err error) {
 	if d.bans == nil {
-		return 0
+		return 0, false, nil
 	}
 	c, err := d.client()
 	if err != nil {
-		return 0
+		if _, statErr := os.Lstat(d.sock); errors.Is(statErr, os.ErrNotExist) {
+			// An offline ban still applies to saved playlists and future adds.
+			return 0, false, nil
+		}
+		return 0, false, err
 	}
 	pl, err := d.playlist(c)
-	if err != nil {
-		return 0
+	if err != nil || len(pl) == 0 {
+		return 0, false, err
 	}
-	removed := 0
+	pos, err := snapshotProperty[int](c, "playlist-pos", 3*time.Second)
+	if err != nil {
+		return 0, false, err
+	}
+	newPos := pos
 	// walk backwards: playlist-remove shifts every later index
 	for i := len(pl) - 1; i >= 0; i-- {
 		if d.bans.match(d.titleOf(pl[i]), pl[i].Filename) == nil {
@@ -97,61 +123,105 @@ func (d *daemon) purgeBanned() int {
 		ctx, cancel := ctxTimeout(10 * time.Second)
 		_, errstr, cerr := c.Call(ctx, "playlist-remove", i)
 		cancel()
-		if cerr != nil || (errstr != "" && errstr != "success") {
-			continue
+		if cerr != nil {
+			// A timed-out removal may still have changed mpv's indexes.
+			return removed, playingRemoved, fmt.Errorf("remove track #%d: %w", i+1, cerr)
+		}
+		if errstr != "" && errstr != "success" {
+			err = fmt.Errorf("remove track #%d: %s", i+1, errstr)
+			break
 		}
 		removed++
+		if i == pos {
+			playingRemoved = true
+		}
+		if i < pos {
+			newPos--
+		}
 	}
-	if removed > 0 {
-		d.persistBannedPlaylists()
+	if removed > 0 && !playingRemoved && pos >= 0 && pos < len(pl) {
+		want := jumpTarget{Idx: newPos, File: pl[pos].Filename}
+		ctx, cancel := ctxTimeout(10 * time.Second)
+		_, errstr, jumpErr := c.Call(ctx, "set_property", "playlist-pos", want.Idx)
+		cancel()
+		if jumpErr == nil && errstr != "" && errstr != "success" {
+			jumpErr = errors.New(errstr)
+		}
+		if jumpErr == nil {
+			_, jumpErr = verifyJump(c, want, 600*time.Millisecond)
+		}
+		if jumpErr != nil {
+			err = errors.Join(err, fmt.Errorf("restore playing track at #%d: %w", want.Idx+1, jumpErr))
+		}
+	}
+	if err == nil && removed > 0 && removed < len(pl) {
 		go d.snapshotWith(c)
 	}
-	return removed
+	return removed, playingRemoved, err
 }
 
 // persistBannedPlaylists rewrites the on-disk m3u files that a restore would
 // otherwise reload with the banned track still inside.
-func (d *daemon) persistBannedPlaylists() {
+func (d *daemon) persistBannedPlaylists() error {
 	if d.bans == nil {
-		return
+		return nil
+	}
+	d.snapMu.Lock()
+	defer d.snapMu.Unlock()
+	banned := func(t Track) bool { return d.bans.match(t.Title, t.URL) != nil }
+	var result error
+	recordError := func(path string, err error) {
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("purge saved tracks in %s: %w", path, err))
+		}
 	}
 	for _, name := range []string{".autosave.m3u", ".restore.m3u"} {
-		path := playlistDir() + "/" + name
+		path := filepath.Join(playlistDir(), name)
 		tracks, err := loadM3U(path)
-		if err != nil || len(tracks) == 0 {
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				recordError(path, err)
+			}
 			continue
 		}
-		keep := make([]Track, 0, len(tracks))
-		for _, t := range tracks {
-			if d.bans.match(t.Title, t.URL) != nil {
-				continue
-			}
-			keep = append(keep, t)
-		}
+		keep, _ := filterBannedTracks(tracks, 0, banned)
 		if len(keep) == len(tracks) {
 			continue
 		}
-		if len(keep) > 0 {
-			_ = writeM3U(path, keep)
+		if len(keep) == 0 {
+			fmt.Fprintf(os.Stderr, "ban purge: keeping %s because all tracks match\n", path)
+			continue
 		}
+		recordError(path, writeM3U(path, keep))
 	}
-	// the json snapshot can list a banned track too
-	if snap, err := loadSnapshot(stateFile()); err == nil && len(snap.Tracks) > 0 {
-		keep := make([]Track, 0, len(snap.Tracks))
-		for _, t := range snap.Tracks {
-			if d.bans.match(t.Title, t.URL) != nil {
-				continue
-			}
-			keep = append(keep, t)
+	path := stateFile()
+	snap, err := loadSnapshot(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			recordError(path, err)
 		}
-		if len(keep) != len(snap.Tracks) && len(keep) > 0 {
-			snap.Tracks = keep
-			if snap.Pos >= len(keep) {
-				snap.Pos = len(keep) - 1
-			}
-			_ = saveSnapshot(stateFile(), snap)
-		}
+		return result
 	}
+	keep, pos := filterBannedTracks(snap.Tracks, snap.Pos, banned)
+	if len(keep) == len(snap.Tracks) {
+		return result
+	}
+	if len(keep) == 0 {
+		fmt.Fprintf(os.Stderr, "ban purge: keeping %s because all tracks match\n", path)
+		return result
+	}
+	if snap.Pos < 0 || snap.Pos >= len(snap.Tracks) || banned(snap.Tracks[snap.Pos]) {
+		snap.TimePos = 0 // The saved offset belonged to a different track.
+	}
+	snap.Tracks, snap.Pos = keep, pos
+	if err := saveSnapshot(path, snap); err != nil {
+		recordError(path, err)
+	} else {
+		d.lastGood = &snap
+		// Supersede any in-flight autosave read from before the purge.
+		d.lastSnapAt, d.lastSnapErr = time.Now(), nil
+	}
+	return result
 }
 
 func (d *daemon) unban(spec string) (string, error) {
@@ -162,9 +232,12 @@ func (d *daemon) unban(spec string) (string, error) {
 	if err != nil {
 		return "", errors.New("usage: dj unban <n>   (n = number from dj bans)")
 	}
-	e, ok := d.bans.remove(n)
+	e, ok, err := d.bans.remove(n)
 	if !ok {
 		return "", fmt.Errorf("no ban #%d", n)
+	}
+	if err != nil {
+		return "", fmt.Errorf("unbanned but NOT persisted (%w) — will be lost on restart: %s", err, e.Title)
 	}
 	return "unbanned: " + e.Title, nil
 }
